@@ -529,7 +529,7 @@ public class PetView extends View {
         float cardW = Math.min(vw * 0.155f, vh * 0.28f);
         cardW = Math.min(cardW, (vw * 0.94f - (row1 - 1) * gap) / row1);
         float cardH = cardW * 1.32f;
-        float labelH = vh * 0.050f;
+        float labelH = vh * 0.062f;
         float gapY = vh * 0.045f;
         float totalH = labelH * 2 + cardH * 2 + gapY;
         float y0 = Math.max(vh * 0.06f, (vh - totalH) * 0.5f);
@@ -548,7 +548,11 @@ public class PetView extends View {
 
             tmpPaint.setTextSize(vh * 0.028f);
             tmpPaint.setColor(0xE6FFFFFF);
-            c.drawText(g == 0 ? "默认萌宠" : "6.4 要 9.9元萌宠", vw * 0.5f, ty + labelH * 0.72f, tmpPaint);
+            String lab = g == 0 ? "默认萌宠" : "6.4 要 9.9元萌宠";
+            tmpPaint.setTextAlign(Paint.Align.LEFT);
+            float labW = tmpPaint.measureText(lab);
+            c.drawText(lab, (vw - labW) * 0.5f, ty + labelH * 0.5f + vh * 0.010f, tmpPaint);
+            tmpPaint.setTextAlign(Paint.Align.CENTER);
 
             float top = ty + labelH;
             float rowW = cnt * cardW + (cnt - 1) * gap;
