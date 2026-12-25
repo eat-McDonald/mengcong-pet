@@ -42,21 +42,20 @@ public class PetView extends View {
 
     /* 可切换的萌宠：资源 / 名字 / 卡片角标 / 脖子与水平轴归一化位置 */
     private static final int[] PET_RES = {
-            R.drawable.pet, R.drawable.pet4, R.drawable.pet5, R.drawable.pet2, R.drawable.pet3,
-            R.drawable.pet6, R.drawable.pet7,
-            R.drawable.pet8};
-    private static final String[] PET_NAME = {"噜噜", "噜妹", "噜噜&噜妹", "白云猫", "小柴犬",
-            "小熊猫", "小浣熊", "大熊猫"};
-    private static final String[] PET_TAG = {"SHIZI", "DUCK", "DUO", "MILK", "CHAI", "PANDA", "RACCOON", "BAMBOO"};
+            R.drawable.pet2, R.drawable.pet3, R.drawable.pet6, R.drawable.pet7, R.drawable.pet8,
+            R.drawable.pet, R.drawable.pet4, R.drawable.pet5};
+    private static final String[] PET_NAME = {"白云猫", "小柴犬", "小熊猫", "小浣熊", "大熊猫",
+            "噦噦", "噦妹", "噦噦&噦妹"};
+    private static final String[] PET_TAG = {"MILK", "CHAI", "PANDA", "RACCOON", "BAMBOO", "SHIZI", "DUCK", "DUO"};
     private static final float[][] PET_GEO = {
+            {0.5000f, 0.5600f},
+            {0.5000f, 0.5600f},
+            {0.5000f, 0.5600f},
+            {0.5000f, 0.5600f},
+            {0.5000f, 0.5600f},
             {0.4999f, 0.5686f},
             {0.5000f, 0.5750f},
-            {0.5000f, 0.5200f},
-            {0.5000f, 0.5600f},
-            {0.5000f, 0.5600f},
-            {0.5000f, 0.5600f},
-            {0.5000f, 0.5600f},
-            {0.5000f, 0.5600f}};
+            {0.5000f, 0.5200f}};
     private static RectF[] newRectFs(int n) {
         RectF[] a = new RectF[n];
         for (int i = 0; i < n; i++) a[i] = new RectF();
@@ -464,7 +463,7 @@ public class PetView extends View {
         c.drawBitmapMesh(pet, MX, MY, verts, 0, null, 0, petPaint);
 
         // 眨眼：闭眼贴片走同一套网格顶点，和身体完全同步，不会穿模（只有小柿子有闭眼贴图）
-        float ba = petIdx == 0 ? blinkAlpha() : 0f;
+        float ba = (PET_RES[petIdx] == R.drawable.pet) ? blinkAlpha() : 0f;
         if (ba > 0.01f) {
             petPaint.setAlpha((int) (255 * clamp(ba, 0f, 1f)));
             c.drawBitmapMesh(eye, MX, MY, verts, 0, null, 0, petPaint);
@@ -547,7 +546,7 @@ public class PetView extends View {
 
             tmpPaint.setTextSize(vh * 0.028f);
             tmpPaint.setColor(0xE6FFFFFF);
-            c.drawText(g == 0 ? "默认萌宠" : "6.4要9.9萌宠", vw * 0.5f, ty + labelH * 0.72f, tmpPaint);
+            c.drawText(g == 0 ? "默认萌宠" : "6.4 要 9.9元萌宠", vw * 0.5f, ty + labelH * 0.72f, tmpPaint);
 
             float top = ty + labelH;
             float rowW = cnt * cardW + (cnt - 1) * gap;
