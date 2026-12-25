@@ -1,0 +1,13 @@
+# build output
+build/
+*.apk
+*.idsig
+
+# toolchain / temp
+dl/
+*.zip
+*.log
+*.txt
+
+# previews
+*.png
