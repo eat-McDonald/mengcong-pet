@@ -520,59 +520,78 @@ public class PetView extends View {
         tmpPaint.setColor(0x8A2A2340);
         c.drawRect(0, 0, vw, vh, tmpPaint);
 
-        int n = PET_RES.length;
+        // 两行分组：第一行默认萌宠，第二行后加的新萌宠
+        int row1 = Math.min(5, PET_RES.length);
+        int row2 = PET_RES.length - row1;
+
         float gap = dp(14);
         float cardW = Math.min(vw * 0.155f, vh * 0.28f);
-        cardW = Math.min(cardW, (vw * 0.94f - (n - 1) * gap) / n);
+        cardW = Math.min(cardW, (vw * 0.94f - (row1 - 1) * gap) / row1);
         float cardH = cardW * 1.32f;
-        float total = n * cardW + (n - 1) * gap;
-        float x0 = (vw - total) * 0.5f;
-        float top = vh * 0.30f;
+        float labelH = vh * 0.050f;
+        float gapY = vh * 0.045f;
+        float totalH = labelH * 2 + cardH * 2 + gapY;
+        float y0 = Math.max(vh * 0.06f, (vh - totalH) * 0.5f);
 
-        // 标题
+        float nameSize = Math.min(vh * 0.025f, cardW * 0.20f);
+        float tagSize = Math.min(vh * 0.015f, cardW * 0.12f);
+
         tmpPaint.setTextAlign(Paint.Align.CENTER);
-        tmpPaint.setTextSize(vh * 0.023f);
         tmpPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-        tmpPaint.setColor(0xE6FFFFFF);
-        c.drawText("选择萌宠", vw * 0.5f, top - vh * 0.036f, tmpPaint);
-        tmpPaint.setTextAlign(Paint.Align.LEFT);
 
-        for (int i = 0; i < n; i++) {
-            float l = x0 + i * (cardW + gap);
-            cardRect[i].set(l, top, l + cardW, top + cardH);
-            boolean sel = (i == petIdx);
+        for (int g = 0; g < 2; g++) {
+            int startIdx = g == 0 ? 0 : row1;
+            int cnt = g == 0 ? row1 : row2;
+            if (cnt <= 0) continue;
+            float ty = y0 + g * (labelH + cardH + gapY);
 
-            tmpPaint.setStyle(Paint.Style.FILL);
-            tmpPaint.setColor(sel ? 0x5CFFFFFF : 0x2BFFFFFF);
-            c.drawRoundRect(cardRect[i], dp(16), dp(16), tmpPaint);
-            tmpPaint.setStyle(Paint.Style.STROKE);
-            tmpPaint.setStrokeWidth(sel ? dp(2.4f) : dp(1.2f));
-            tmpPaint.setColor(sel ? 0xFFFFFFFF : 0x59FFFFFF);
-            c.drawRoundRect(cardRect[i], dp(16), dp(16), tmpPaint);
-            tmpPaint.setStyle(Paint.Style.FILL);
+            tmpPaint.setTextSize(vh * 0.028f);
+            tmpPaint.setColor(0xE6FFFFFF);
+            c.drawText(g == 0 ? "默认萌宠" : "6.4要9.9萌宠", vw * 0.5f, ty + labelH * 0.72f, tmpPaint);
 
-            // 缩略图（贴图缺失时跳过，避免空指针）
-            Bitmap b = petBmps[i];
-            if (b == null || b.isRecycled()) continue;
-            float boxW = cardW * 0.84f, boxH = cardH * 0.68f;
-            float sc = Math.min(boxW / b.getWidth(), boxH / b.getHeight());
-            float dw = b.getWidth() * sc, dh = b.getHeight() * sc;
-            float dl = l + (cardW - dw) * 0.5f;
-            float dt = top + cardH * 0.06f + (boxH - dh) * 0.5f;
-            dst.set(dl, dt, dl + dw, dt + dh);
-            c.drawBitmap(b, null, dst, petPaint);
+            float top = ty + labelH;
+            float rowW = cnt * cardW + (cnt - 1) * gap;
+            float x0 = (vw - rowW) * 0.5f;
 
-            // 名字 + 角标
-            tmpPaint.setTextAlign(Paint.Align.CENTER);
-            tmpPaint.setTextSize(vh * 0.025f);
-            tmpPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-            tmpPaint.setColor(0xFFFFFFFF);
-            c.drawText(PET_NAME[i], l + cardW * 0.5f, top + cardH - vh * 0.026f, tmpPaint);
-            tmpPaint.setTextSize(vh * 0.015f);
-            tmpPaint.setColor(sel ? 0xCCFFFFFF : 0x8CFFFFFF);
-            c.drawText(PET_TAG[i], l + cardW * 0.5f, top + cardH - vh * 0.008f, tmpPaint);
-            tmpPaint.setTextAlign(Paint.Align.LEFT);
+            for (int j = 0; j < cnt; j++) {
+                int i = startIdx + j;
+                float l = x0 + j * (cardW + gap);
+                cardRect[i].set(l, top, l + cardW, top + cardH);
+                boolean sel = (i == petIdx);
+
+                tmpPaint.setStyle(Paint.Style.FILL);
+                tmpPaint.setColor(sel ? 0x5CFFFFFF : 0x2BFFFFFF);
+                c.drawRoundRect(cardRect[i], dp(16), dp(16), tmpPaint);
+                tmpPaint.setStyle(Paint.Style.STROKE);
+                tmpPaint.setStrokeWidth(sel ? dp(2.4f) : dp(1.2f));
+                tmpPaint.setColor(sel ? 0xFFFFFFFF : 0x59FFFFFF);
+                c.drawRoundRect(cardRect[i], dp(16), dp(16), tmpPaint);
+                tmpPaint.setStyle(Paint.Style.FILL);
+
+                // 缩略图（贴图缺失时跳过，避免空指针）
+                Bitmap b = petBmps[i];
+                if (b == null || b.isRecycled()) continue;
+                float boxW = cardW * 0.84f, boxH = cardH * 0.66f;
+                float sc = Math.min(boxW / b.getWidth(), boxH / b.getHeight());
+                float dw = b.getWidth() * sc, dh = b.getHeight() * sc;
+                float dl = l + (cardW - dw) * 0.5f;
+                float dt = top + cardH * 0.06f + (boxH - dh) * 0.5f;
+                dst.set(dl, dt, dl + dw, dt + dh);
+                c.drawBitmap(b, null, dst, petPaint);
+
+                // 名字 + 角标
+                tmpPaint.setTextAlign(Paint.Align.CENTER);
+                tmpPaint.setTextSize(nameSize);
+                tmpPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                tmpPaint.setColor(0xFFFFFFFF);
+                c.drawText(PET_NAME[i], l + cardW * 0.5f, top + cardH - vh * 0.026f, tmpPaint);
+                tmpPaint.setTextSize(tagSize);
+                tmpPaint.setColor(sel ? 0xCCFFFFFF : 0x8CFFFFFF);
+                c.drawText(PET_TAG[i], l + cardW * 0.5f, top + cardH - vh * 0.009f, tmpPaint);
+                tmpPaint.setTextAlign(Paint.Align.LEFT);
+            }
         }
+        tmpPaint.setTextAlign(Paint.Align.LEFT);
     }
 
     private void handlePickerTap(float x, float y) {
