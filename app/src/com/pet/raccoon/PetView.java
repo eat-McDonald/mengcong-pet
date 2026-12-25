@@ -42,12 +42,14 @@ public class PetView extends View {
 
     /* 可切换的萌宠：资源 / 名字 / 卡片角标 / 脖子与水平轴归一化位置 */
     private static final int[] PET_RES = {
-            R.drawable.pet2, R.drawable.pet3, R.drawable.pet6, R.drawable.pet7, R.drawable.pet8,
-            R.drawable.pet, R.drawable.pet4, R.drawable.pet5};
-    private static final String[] PET_NAME = {"白云猫", "小柴犬", "小熊猫", "小浣熊", "大熊猫",
-            "噦噦", "噦妹", "噦噦&噦妹"};
-    private static final String[] PET_TAG = {"MILK", "CHAI", "PANDA", "RACCOON", "BAMBOO", "SHIZI", "DUCK", "DUO"};
+            R.drawable.pet9, R.drawable.pet2, R.drawable.pet3, R.drawable.pet6, R.drawable.pet7,
+            R.drawable.pet8, R.drawable.pet, R.drawable.pet4, R.drawable.pet5};
+    private static final String[] PET_NAME = {"小P", "白云猫", "小柴犬", "小熊猫", "小浣熊",
+            "大熊猫", "噦噦", "噦妹", "噦噦&噦妹"};
+    private static final String[] PET_TAG = {"XPENG", "MILK", "CHAI", "PANDA", "RACCOON", "BAMBOO",
+            "SHIZI", "DUCK", "DUO"};
     private static final float[][] PET_GEO = {
+            {0.5000f, 0.5200f},
             {0.5000f, 0.5600f},
             {0.5000f, 0.5600f},
             {0.5000f, 0.5600f},
@@ -520,7 +522,7 @@ public class PetView extends View {
         c.drawRect(0, 0, vw, vh, tmpPaint);
 
         // 两行分组：第一行默认萌宠，第二行后加的新萌宠
-        int row1 = Math.min(5, PET_RES.length);
+        int row1 = Math.min(6, PET_RES.length);
         int row2 = PET_RES.length - row1;
 
         float gap = dp(14);
