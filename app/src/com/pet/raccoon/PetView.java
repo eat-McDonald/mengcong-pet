@@ -247,7 +247,7 @@ public class PetView extends View {
             bw = spriteW * k;
             bh = spriteH * k;
             cx = w * 0.5f;
-            groundY = h * 0.885f;
+            groundY = h * 0.935f;
         }
 
         bgPaint.setShader(new LinearGradient(0, 0, 0, h,
