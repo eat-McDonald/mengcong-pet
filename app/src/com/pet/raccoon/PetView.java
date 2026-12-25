@@ -41,21 +41,38 @@ public class PetView extends View {
     private float neckPX, neckPY;
 
     /* 可切换的萌宠：资源 / 名字 / 卡片角标 / 脖子与水平轴归一化位置 */
-    private static final int[] PET_RES = {R.drawable.pet, R.drawable.pet2, R.drawable.pet3};
-    private static final String[] PET_NAME = {"小柿子", "白云猫", "小柴犬"};
-    private static final String[] PET_TAG = {"SHIZI", "MILK", "CHAI"};
+    private static final int[] PET_RES = {
+            R.drawable.pet, R.drawable.pet4, R.drawable.pet5, R.drawable.pet2, R.drawable.pet3};
+    private static final String[] PET_NAME = {"噜噜", "噜妹", "噜噜&噜妹", "白云猫", "小柴犬"};
+    private static final String[] PET_TAG = {"SHIZI", "DUCK", "DUO", "MILK", "CHAI"};
     private static final float[][] PET_GEO = {
             {0.4999f, 0.5686f},
+            {0.5000f, 0.5750f},
+            {0.5000f, 0.5200f},
             {0.5000f, 0.5600f},
             {0.5000f, 0.5600f}};
+    private static RectF[] newRectFs(int n) {
+        RectF[] a = new RectF[n];
+        for (int i = 0; i < n; i++) a[i] = new RectF();
+        return a;
+    }
     private final Bitmap[] petBmps = new Bitmap[PET_RES.length];
     private int petIdx = 0;
+    /* 双人同框贴图是两张立绘拼的，头部网格摆动会在手臂处撕开，这里单独压低幅度 */
+    private float warpK = 1f, animK = 1f;
     private SharedPreferences prefs;
 
     /* 左下角换宠按钮 + 选择面板 */
     private boolean pickerOpen = false;
     private float btnCx, btnCy, btnR;
-    private final RectF[] cardRect = {new RectF(), new RectF(), new RectF()};
+
+    /* 横版时间/日期可调参数：长按左上角打开调节面板，存 prefs 持久化 */
+    private float pSize = 0.2000f, pMargin = 0.0176f, pBase = 0.240f, pGap = 0.093f, pDateK = 0.414f;
+    private boolean tunerOpen = false;
+    private final RectF[] tunerBtn = {new RectF(), new RectF(), new RectF(), new RectF(), new RectF(),
+            new RectF(), new RectF(), new RectF(), new RectF(), new RectF()};
+    private final RectF tunerDone = new RectF(), tunerReset = new RectF();
+    private final RectF[] cardRect = newRectFs(PET_RES.length);
 
     private final float[] verts = new float[VN * 2];
     private final float[] vx0 = new float[VN];
@@ -75,10 +92,13 @@ public class PetView extends View {
 
     /* 时钟 */
     private static final String[] WEEK = {"周日", "周一", "周二", "周三", "周四", "周五", "周六"};
+    private static final String[] WEEK_EN = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
     private final SimpleDateFormat fmtTime = new SimpleDateFormat("HH:mm", Locale.CHINA);
     private final SimpleDateFormat fmtDate = new SimpleDateFormat("M月d日", Locale.CHINA);
+    private final SimpleDateFormat fmtDateShort = new SimpleDateFormat("M/d", Locale.CHINA);
     private final Calendar cal = Calendar.getInstance();
-    private String clockMain = "", clockSub = "";
+    private String clockMain = "", clockSub = "", clockDate = "", clockWeek = "";
+    private Typeface cuteFace = null;
     private long clockAt = 0L;
 
     /* 布局 */
@@ -114,7 +134,17 @@ public class PetView extends View {
         for (int i = 0; i < PET_RES.length; i++) {
             petBmps[i] = BitmapFactory.decodeResource(getResources(), PET_RES[i], o);
         }
+        try {
+            cuteFace = ctx.getResources().getFont(R.font.zcool_huangyou);
+        } catch (Throwable e) {
+            cuteFace = Typeface.create("sans-serif-black", Typeface.BOLD);
+        }
         prefs = ctx.getSharedPreferences("pet", Context.MODE_PRIVATE);
+        pSize = prefs.getFloat("clk_size", pSize);
+        pMargin = prefs.getFloat("clk_margin", pMargin);
+        pBase = prefs.getFloat("clk_base", pBase);
+        pGap = prefs.getFloat("clk_gap", pGap);
+        pDateK = prefs.getFloat("clk_datek", pDateK);
         petIdx = Math.max(0, Math.min(PET_RES.length - 1, prefs.getInt("idx", 0)));
         applyPet(petIdx);
 
@@ -129,6 +159,9 @@ public class PetView extends View {
         spriteW = pet.getWidth();
         spriteH = pet.getHeight();
         axFrac = PET_GEO[i][0];
+        boolean duoArt = (PET_RES[i] == R.drawable.pet5);
+        warpK = duoArt ? 0f : 1f;
+        animK = duoArt ? 0.55f : 1f;
         neckPX = 0.5f * spriteW;
         neckPY = PET_GEO[i][1] * spriteH;
         for (int j = 0; j <= MY; j++) {
@@ -259,6 +292,10 @@ public class PetView extends View {
                 return true;
             case MotionEvent.ACTION_UP:
                 float dur = SystemClock.uptimeMillis() - downAt;
+                if (tunerOpen) {
+                    handleTunerTap(e.getX(), e.getY());
+                    return true;
+                }
                 if (pickerOpen) {
                     handlePickerTap(e.getX(), e.getY());
                     return true;
@@ -271,7 +308,14 @@ public class PetView extends View {
                 }
                 if (Math.hypot(e.getX() - downX, e.getY() - downY) < dp(40)) {
                     if (dur >= 900) {
-                        if (onLongPress != null) onLongPress.run();
+                        if (!overlayMode && !narrow && downX < vw * 0.42f && downY < vh * 0.46f) {
+                            // 长按左上角：打开时间/日期调节面板
+                            pickerOpen = false;
+                            tunerOpen = true;
+                            invalidate();
+                        } else if (onLongPress != null) {
+                            onLongPress.run();
+                        }
                     } else if (dur < 900) {
                         tap(e.getX(), e.getY());
                     }
@@ -358,22 +402,23 @@ public class PetView extends View {
             squash = 0.022f * (float) Math.cos(Math.PI * u);
         }
 
-        float breathe = 0.014f * (float) Math.sin(t * TAU / 3.4f);
+        float breathe = 0.014f * animK * (float) Math.sin(t * TAU / 3.4f);
         float sy = 1f + breathe + squash;
         float sx = 1f - 0.5f * (breathe + squash);
-        float rotDeg = 1.1f * (float) Math.sin(t * TAU / 7.6f);
+        float rotDeg = 1.1f * animK * (float) Math.sin(t * TAU / 7.6f);
         float sinRot = (float) Math.sin(Math.toRadians(rotDeg));
-        float swayPx = 2.0f * (float) Math.sin(t * TAU / 9.6f);
+        float swayPx = 2.0f * animK * (float) Math.sin(t * TAU / 9.6f);
 
         float headDeg = 3.4f * (float) Math.sin(t * TAU / 6.8f + 0.9f)
                 + 1.0f * (float) Math.sin(t * TAU / 2.5f)
                 + 3.4f * (float) Math.sin(t * TAU / 17f);
         headDeg += tapHeadDeg * clamp(1f - (now - tapAt) / 1900f, 0f, 1f);
+        headDeg *= warpK;
         float sinAng = (float) Math.sin(Math.toRadians(headDeg));
-        float bob = 1.7f * (float) Math.sin(t * TAU / 3.4f + 0.4f);
+        float bob = 1.7f * warpK * (float) Math.sin(t * TAU / 3.4f + 0.4f);
 
-        float fruitX = 3.0f * (float) Math.sin(t * TAU / 2.2f + 1.1f);
-        float fruitY = 1.4f * (float) Math.sin(t * TAU / 1.7f);
+        float fruitX = 3.0f * warpK * (float) Math.sin(t * TAU / 2.2f + 1.1f);
+        float fruitY = 1.4f * warpK * (float) Math.sin(t * TAU / 1.7f);
 
         // 脚下影子
         if (!overlayMode) {
@@ -431,6 +476,7 @@ public class PetView extends View {
             // 左下角换宠按钮：只在横版大窗出现，1/3 分屏窄窗不画
             if (!narrow) drawSwitchButton(c);
             if (pickerOpen && !narrow) drawPicker(c);
+            if (tunerOpen && !narrow) drawTuner(c);
         }
     }
 
@@ -471,6 +517,7 @@ public class PetView extends View {
         int n = PET_RES.length;
         float gap = dp(14);
         float cardW = Math.min(vw * 0.155f, vh * 0.28f);
+        cardW = Math.min(cardW, (vw * 0.94f - (n - 1) * gap) / n);
         float cardH = cardW * 1.32f;
         float total = n * cardW + (n - 1) * gap;
         float x0 = (vw - total) * 0.5f;
@@ -498,8 +545,9 @@ public class PetView extends View {
             c.drawRoundRect(cardRect[i], dp(16), dp(16), tmpPaint);
             tmpPaint.setStyle(Paint.Style.FILL);
 
-            // 缩略图
+            // 缩略图（贴图缺失时跳过，避免空指针）
             Bitmap b = petBmps[i];
+            if (b == null || b.isRecycled()) continue;
             float boxW = cardW * 0.84f, boxH = cardH * 0.68f;
             float sc = Math.min(boxW / b.getWidth(), boxH / b.getHeight());
             float dw = b.getWidth() * sc, dh = b.getHeight() * sc;
@@ -534,6 +582,135 @@ public class PetView extends View {
         invalidate();
     }
 
+
+    /* ---------------- 横版时间 / 日期调节面板 ---------------- */
+
+    private void drawTuner(Canvas c) {
+        tmpPaint.setShader(null);
+        tmpPaint.setStyle(Paint.Style.FILL);
+        tmpPaint.setColor(0x8A2A2340);
+        c.drawRect(0, 0, vw, vh, tmpPaint);
+
+        float panelW = Math.min(vw * 0.66f, vh * 1.15f);
+        float panelH = vh * 0.80f;
+        float left = (vw - panelW) * 0.5f;
+        float top = (vh - panelH) * 0.5f;
+        RectF panel = new RectF(left, top, left + panelW, top + panelH);
+
+        tmpPaint.setColor(0xF2201A32);
+        c.drawRoundRect(panel, dp(22), dp(22), tmpPaint);
+        tmpPaint.setStyle(Paint.Style.STROKE);
+        tmpPaint.setStrokeWidth(Math.max(dp(1.6f), vh * 0.0024f));
+        tmpPaint.setColor(0x66FFFFFF);
+        c.drawRoundRect(panel, dp(22), dp(22), tmpPaint);
+        tmpPaint.setStyle(Paint.Style.FILL);
+
+        clockSubPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        clockSubPaint.setColor(0xFFFFFFFF);
+        clockSubPaint.setTextSize(vh * 0.030f);
+        String title = "时间 / 日期 调节";
+        c.drawText(title, left + panelW * 0.5f - clockSubPaint.measureText(title) * 0.5f,
+                top + vh * 0.068f, clockSubPaint);
+
+        String[] names = {"字号", "左边距", "上边距", "行距", "日期字号"};
+        float[] vals = {pSize, pMargin, pBase, pGap, pDateK};
+        float rowH = panelH * 0.128f;
+        float firstCy = top + panelH * 0.225f;
+        float bR = Math.min(vh * 0.040f, rowH * 0.30f);
+
+        for (int i = 0; i < 5; i++) {
+            float cy = firstCy + i * rowH;
+
+            clockSubPaint.setTextSize(vh * 0.026f);
+            clockSubPaint.setColor(0xFFEDE9F7);
+            c.drawText(names[i], left + panelW * 0.09f, cy + vh * 0.009f, clockSubPaint);
+
+            clockSubPaint.setColor(0xB3FFFFFF);
+            String v = String.format(Locale.US, "%.1f%%", vals[i] * 100f);
+            float vx = left + panelW * 0.62f;
+            c.drawText(v, vx - clockSubPaint.measureText(v) * 0.5f, cy + vh * 0.009f, clockSubPaint);
+
+            float mx = left + panelW * 0.795f, px = left + panelW * 0.930f;
+            tunerBtn[i * 2].set(mx - bR, cy - bR, mx + bR, cy + bR);
+            tunerBtn[i * 2 + 1].set(px - bR, cy - bR, px + bR, cy + bR);
+
+            tmpPaint.setColor(0xE6FFFFFF);
+            c.drawCircle(mx, cy, bR, tmpPaint);
+            c.drawCircle(px, cy, bR, tmpPaint);
+            tmpPaint.setStyle(Paint.Style.STROKE);
+            tmpPaint.setStrokeWidth(Math.max(dp(2.0f), vh * 0.0032f));
+            tmpPaint.setColor(0xFF241E33);
+            c.drawLine(mx - bR * 0.42f, cy, mx + bR * 0.42f, cy, tmpPaint);
+            c.drawLine(px - bR * 0.42f, cy, px + bR * 0.42f, cy, tmpPaint);
+            c.drawLine(px, cy - bR * 0.42f, px, cy + bR * 0.42f, tmpPaint);
+            tmpPaint.setStyle(Paint.Style.FILL);
+        }
+
+        float fy = top + panelH * 0.925f;
+        tunerReset.set(left + panelW * 0.14f, fy - vh * 0.033f, left + panelW * 0.42f, fy + vh * 0.033f);
+        tunerDone.set(left + panelW * 0.58f, fy - vh * 0.033f, left + panelW * 0.86f, fy + vh * 0.033f);
+        tmpPaint.setColor(0x26FFFFFF);
+        c.drawRoundRect(tunerReset, dp(12), dp(12), tmpPaint);
+        tmpPaint.setColor(0xE6FFFFFF);
+        c.drawRoundRect(tunerDone, dp(12), dp(12), tmpPaint);
+
+        clockSubPaint.setTextSize(vh * 0.024f);
+        clockSubPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        String r1 = "重置", r2 = "完成";
+        clockSubPaint.setColor(0xCCFFFFFF);
+        c.drawText(r1, tunerReset.centerX() - clockSubPaint.measureText(r1) * 0.5f,
+                tunerReset.centerY() + vh * 0.008f, clockSubPaint);
+        clockSubPaint.setColor(0xFF241E33);
+        c.drawText(r2, tunerDone.centerX() - clockSubPaint.measureText(r2) * 0.5f,
+                tunerDone.centerY() + vh * 0.008f, clockSubPaint);
+    }
+
+    private void handleTunerTap(float x, float y) {
+        float[] steps = {0.002f, 0.001f, 0.002f, 0.002f, 0.010f};
+        float[] lo = {0.05f, 0.000f, 0.000f, 0.020f, 0.20f};
+        float[] hi = {0.25f, 0.150f, 0.600f, 0.300f, 1.00f};
+        for (int i = 0; i < 5; i++) {
+            if (tunerBtn[i * 2].contains(x, y)) { bumpTuner(i, -steps[i], lo[i], hi[i]); return; }
+            if (tunerBtn[i * 2 + 1].contains(x, y)) { bumpTuner(i, steps[i], lo[i], hi[i]); return; }
+        }
+        if (tunerDone.contains(x, y)) {
+            tunerOpen = false;
+            saveTuner();
+            invalidate();
+            return;
+        }
+        if (tunerReset.contains(x, y)) {
+            pSize = 0.2000f;
+            pMargin = 0.0176f;
+            pBase = 0.240f;
+            pGap = 0.093f;
+            pDateK = 0.414f;
+            saveTuner();
+            invalidate();
+        }
+    }
+
+    private void bumpTuner(int row, float d, float lo, float hi) {
+        if (row == 0) pSize = clamp(pSize + d, lo, hi);
+        else if (row == 1) pMargin = clamp(pMargin + d, lo, hi);
+        else if (row == 2) pBase = clamp(pBase + d, lo, hi);
+        else if (row == 3) pGap = clamp(pGap + d, lo, hi);
+        else pDateK = clamp(pDateK + d, lo, hi);
+        saveTuner();
+        invalidate();
+    }
+
+    private void saveTuner() {
+        if (prefs == null) return;
+        prefs.edit()
+                .putFloat("clk_size", pSize)
+                .putFloat("clk_margin", pMargin)
+                .putFloat("clk_base", pBase)
+                .putFloat("clk_gap", pGap)
+                .putFloat("clk_datek", pDateK)
+                .apply();
+    }
+
     /** 时间 + 日期：竖长窗口居中偏上，横版窗口左上角 */
     private void drawClock(Canvas c) {
         long t = System.currentTimeMillis();
@@ -542,7 +719,10 @@ public class PetView extends View {
             Date d = new Date(t);
             cal.setTime(d);
             clockMain = fmtTime.format(d);
-            clockSub = fmtDate.format(d) + " " + WEEK[cal.get(Calendar.DAY_OF_WEEK) - 1];
+            int wd = cal.get(Calendar.DAY_OF_WEEK) - 1;
+            clockDate = fmtDateShort.format(d);
+            clockWeek = WEEK[wd];
+            clockSub = clockDate + " " + WEEK[wd];
         }
         if (clockMain.length() == 0) return;
 
@@ -566,20 +746,35 @@ public class PetView extends View {
             subBaseline = faceCy + faceRy + s * 0.125f;
         } else {
             faceCx = faceCy = faceRx = faceRy = faceRad = 0f;
-            s = Math.min(vh * 0.1348f, vw * 0.20f);
+            s = Math.min(vh * pSize, vw * 0.20f);
             clockPaint.setTextSize(s);
             clockPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
             clockPaint.setTextScaleX(0.96f);
-            clockSubPaint.setTextSize(s * 0.414f);
+            clockSubPaint.setTextSize(s * pDateK);
             clockSubPaint.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
-            margin = vw * 0.0176f;
-            baseline = vh * 0.201f;
-            subBaseline = baseline + vh * 0.093f;
+            margin = vw * pMargin;
+            baseline = vh * pBase;
+            subBaseline = baseline + vh * pGap * 0.72f;
         }
 
-        float subS = narrow ? s * 0.082f : s * 0.414f;
+        float subS = narrow ? s * 0.082f : s * pDateK;
         clockSubPaint.setTextSize(subS);
         float subX = narrow ? vw * 0.5f - clockSubPaint.measureText(clockSub) * 0.5f : margin;
+
+        if (!narrow) {
+            // 横版：时间（黑）/ 日期 / 星期（灰紫、更小、行距更紧）
+            clockPaint.setStyle(Paint.Style.FILL);
+            clockPaint.setColor(0xCCFFFFFF);
+            if (cuteFace != null) clockPaint.setTypeface(cuteFace);
+            clockSubPaint.setColor(0x808B84A6);
+            clockSubPaint.setTextSize(vh * 0.038f * (pDateK / 0.414f));
+            clockSubPaint.setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD));
+            c.drawText(clockMain, margin, baseline, clockPaint);
+            String dateLine = clockDate + " " + clockWeek;
+            c.drawText(dateLine, margin, subBaseline, clockSubPaint);
+            c.drawText(dateLine, margin + Math.max(dp(0.7f), vh * 0.0007f), subBaseline, clockSubPaint);
+            return;
+        }
 
         // 竖版：先铺圆角方框刻度和 12/3/6/9（在数字后面），数字画完再叠指针
         if (narrow) {
