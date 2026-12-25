@@ -43,11 +43,11 @@ public class PetView extends View {
     /* 可切换的萌宠：资源 / 名字 / 卡片角标 / 脖子与水平轴归一化位置 */
     private static final int[] PET_RES = {
             R.drawable.pet9, R.drawable.pet2, R.drawable.pet3, R.drawable.pet6, R.drawable.pet7,
-            R.drawable.pet8, R.drawable.pet, R.drawable.pet4, R.drawable.pet5};
+            R.drawable.pet8, R.drawable.pet, R.drawable.pet4, R.drawable.pet5, R.drawable.pet10};
     private static final String[] PET_NAME = {"小P", "白云猫", "小柴犬", "小熊猫", "小浣熊",
-            "大熊猫", "噦噦", "噦妹", "噦噦&噦妹"};
+            "大熊猫", "噦噦", "噦妹", "噦噦&噦妹", "皮卡丘"};
     private static final String[] PET_TAG = {"XPENG", "MILK", "CHAI", "PANDA", "RACCOON", "BAMBOO",
-            "SHIZI", "DUCK", "DUO"};
+            "SHIZI", "DUCK", "DUO", "PIKA"};
     private static final float[][] PET_GEO = {
             {0.5000f, 0.5200f},
             {0.5000f, 0.5600f},
@@ -57,7 +57,8 @@ public class PetView extends View {
             {0.5000f, 0.5600f},
             {0.4999f, 0.5686f},
             {0.5000f, 0.5750f},
-            {0.5000f, 0.5200f}};
+            {0.5000f, 0.5200f},
+            {0.5000f, 0.5600f}};
     private static RectF[] newRectFs(int n) {
         RectF[] a = new RectF[n];
         for (int i = 0; i < n; i++) a[i] = new RectF();
