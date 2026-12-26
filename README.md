@@ -2,10 +2,12 @@
 
 小鹏 P7（E28U / XmartOS / Android 12 / 2400×1200）车机桌面萌宠 App。
 
-- 淡紫渐变背景
-- 1/3 分屏窄窗：圆角方框刻度表盘时钟（时间 / 日期 / 指针 / 刻度）
-- 全屏横版：左上角大号时间（站酷庆科黄油体）+ 一行「12/25 周五」；长按左上角可调字号 / 边距 / 行距 / 日期字号
-- 全屏横版左下角换宠按钮（1/3 分屏不显示），点开是 5 张卡片：噜噜 / 噜妹 / 噜噜&噜妹 / 白云猫 / 小柴犬
+- 4 套纯色渐变背景（薰衣草雾 / 深空蓝灰 / 石墨黑 / 暖咖灰），夜间跟随系统深色模式自动换夜间色；选色卡的左右两半分别预览白天 / 晚上
+- 内置 7 段视频背景（宝可梦 5 段 + 噜噜&噜妹 2 段），静音循环、等比放大铺满整屏不留黑边；1/3 分屏不播视频，回退到萌宠画面
+- 自定义背景：手机扫码进网页上传视频 / 图片，素材存本地，可在面板里点卡片使用、点 × 删除
+- 11 只萌宠：小P / 白云猫 / 小柴犬 / 小熊猫 / 小浣熊 / 大熊猫 / 噜噜 / 噜妹 / 噜噜&噜妹 / 皮卡丘 / 可达鸭；换宠面板分「默认萌宠」+「6.4 要 9.9元萌宠」两行
+- 1/3 分屏窄窗：圆角方框刻度表盘时钟（时间 / 日期 / 指针 / 刻度）；不加按钮，**双击时钟**弹出只含「定制萌宠」的 3 列网格面板
+- 全屏横版：左上角大号时间（站酷庆科黄油体）+ 一行「12/25 周五」；长按左上角可调字号 / 边距 / 行距 / 日期字号；左下角圆形按钮进「自定义按键」菜单（自定义背景 / 定制萌宠）
 - 单张立绘 `drawBitmapMesh` 网格形变做呼吸、重心摇摆、抬头、跳跃；双人同框图为两张立绘合成，关闭头部网格摆动以免手臂处撕开
 - 包名 `com.xpeng.mengcong`，应用名「萌宠」
 
@@ -14,10 +16,12 @@
 ```
 app/AndroidManifest.xml          清单（1/3 分屏 metadata、悬浮窗服务、沉浸式窗口）
 app/src/com/pet/raccoon/         Java 源码（目录名与包名不同，package 仍是 com.xpeng.mengcong）
-    MainActivity.java            入口 + 沉浸全屏 + 厂商 areaType=immersion 绑定
-    PetView.java                 全部绘制与动画（背景 / 表盘 / 萌宠形变 / 换宠面板 / 调参面板）
+    MainActivity.java            入口 + 沉浸全屏 + 厂商 areaType=immersion 绑定 + 视频/自定义背景
+    PetView.java                 全部绘制与动画（背景 / 表盘 / 萌宠形变 / 换宠面板 / 自定义菜单 / 调参面板）
     PetOverlayService.java       桌面悬浮窗服务
-app/res/drawable-nodpi/          立绘：pet.webp 噜噜 / pet4.webp 噜妹 / pet5.webp 双人同框 / pet2.webp 白云猫 / pet3.webp 小柴犬 / eye.webp 眨眼贴片
+    UploadServer.java            局域网 8899 端口上传网页（multipart 收视频/图片）
+    QrUtil.java                  zxing 生成上传地址二维码
+app/res/drawable-nodpi/          立绘：pet 噜妹 / pet2 白云猫 / pet3 小柴犬 / pet4 小熊猫 / pet5 双人同框 / pet6 小浣熊 / pet7 噜噜 / pet8 大熊猫 / pet9 小P / pet10 皮卡丘 / pet11 可达鸭 / eye.webp 眨眼贴片
 app/res/font/                    站酷庆科黄油体（OFL 免费商用）
 app/res/mipmap-xxxhdpi/          黑底白爪印启动图标
 build.ps1                        命令行打包：aapt2 → javac → d8 → 7z → zipalign → apksigner

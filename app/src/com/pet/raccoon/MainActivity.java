@@ -2,27 +2,45 @@ package com.xpeng.mengcong;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.res.AssetFileDescriptor;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.SurfaceTexture;
+import android.media.MediaMetadataRetriever;
+import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.util.Log;
+import android.view.Gravity;
+import android.view.Surface;
+import android.view.TextureView;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.File;
 import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 
 /**
  * 按《小鹏车机三分屏适配技术文档（P7Show 参照）》实现：
  * 1) setContentView 后依次 applyImmersiveMode() / applyXpAreaImmersive()（反射绑 areaType=immersion、areaId=103）
  * 2) onWindowFocusChanged / onMultiWindowModeChanged 两个回调都重入沉浸
  */
-public class MainActivity extends Activity {
+public class MainActivity extends Activity implements PetView.BgHost {
 
     private static final String TAG = "MengCong";
 
@@ -34,13 +52,36 @@ public class MainActivity extends Activity {
             | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
 
     private PetView pet;
+    private TextureView videoView;
+    private FrameLayout root;
+    private MediaPlayer player;
+    private int wantVideo = -1;
+    /** 抽封面备选时间点（秒），从亮处往暗处退 */
+    private static final long[] THUMB_MS = {3, 5, 2, 8, 12, 1};
+    private boolean narrowNow = false;
     private boolean overlayHinted = false;
+
+    /* ---- 手机扫码上传 + 自定义素材 ---- */
+    private static final int UP_PORT = 8899;
+    private UploadServer uploadServer;
+    private View uploadPanel;
+    private String[] custFiles = new String[0];
+    private String[] custNames = new String[0];
+    private int[] custTypes = new int[0];
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        root = new FrameLayout(this);
+        root.setBackgroundColor(0xFF000000);
+        videoView = new TextureView(this);
+        videoView.setAlpha(0f);
+        root.addView(videoView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
         pet = new PetView(this);
+        pet.setBgHost(this);
         pet.setOnLongPress(new Runnable() {
             @Override public void run() {
                 toast(Settings.canDrawOverlays(MainActivity.this)
@@ -49,11 +90,29 @@ public class MainActivity extends Activity {
                 if (!Settings.canDrawOverlays(MainActivity.this)) openOverlaySettings();
             }
         });
-        setContentView(pet);
+        root.addView(pet, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        setContentView(root);
         getWindow().setLayout(WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT);
+        videoView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            @Override public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int h) {
+                if (wantVideo >= 0) startVideo(wantVideo);
+            }
+            @Override public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int h) {
+                if (player != null) fitVideo(player.getVideoWidth(), player.getVideoHeight());
+            }
+            @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture st) { return true; }
+            @Override public void onSurfaceTextureUpdated(SurfaceTexture st) { }
+        });
+
         applyImmersiveMode();
         applyXpAreaImmersive();
+
+        loadThumbs();
+        loadCustom();
+        if (pet.isVideoBg()) startVideo(pet.videoIndex());
+        else if (pet.isCustomBg()) playCustom(pet.customIndex());
     }
 
     /** 通用沉浸全屏（标准 API）：边到边铺满 + 隐藏系统栏 + 延迟再压一次 */
@@ -186,11 +245,15 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         applyImmersiveMode();
+        if (pet != null && pet.isVideoBg()) startVideo(pet.videoIndex());
+        else if (pet != null && pet.isCustomBg()) playCustom(pet.customIndex());
     }
 
     @Override
     protected void onStop() {
         super.onStop();
+        if (player != null && player.isPlaying()) player.pause();
+        if (uploadPanel != null) closeUploadPanel();
         showOverlay();
     }
 
@@ -213,6 +276,582 @@ public class MainActivity extends Activity {
         super.onConfigurationChanged(newConfig);
         // 分屏尺寸变化只重排，不重建，宠物动画不中断
         if (pet != null) pet.requestLayout();
+        if (player != null) fitVideo(player.getVideoWidth(), player.getVideoHeight());
         applyImmersiveMode();
     }
+
+    /* ---------------- 视频背景（PetView 会回调这两个方法） ---------------- */
+
+    @Override
+    public void playVideo(int i) {
+        startVideo(i);
+    }
+
+    /** 1/3 分屏：切回定制萌宠画面，视频停掉省电 */
+    @Override
+    public void setNarrow(boolean narrow) {
+        narrowNow = narrow;
+        if (narrow) {
+            releasePlayer();
+            if (videoView != null) {
+                videoView.setAlpha(0f);
+                videoView.setVisibility(View.INVISIBLE);
+            }
+        } else if (pet != null && pet.isVideoBg()) {
+            startVideo(pet.videoIndex());
+        } else if (pet != null && pet.isCustomVideo()) {
+            playCustom(pet.customIndex());
+        }
+    }
+
+    @Override
+    public void openUpload() {
+        showUploadPanel();
+    }
+
+    @Override
+    public void playCustom(int i) {
+        if (i < 0 || i >= custFiles.length) return;
+        if (narrowNow) {   // 1/3 分屏只留萌宠
+            stopVideo();
+            pet.setCustomImage(null);
+            return;
+        }
+        if (custTypes[i] == 0) {
+            pet.setCustomImage(null);
+            startVideoFile(custFiles[i]);
+        } else {
+            stopVideo();
+            pet.setCustomImage(decodeImage(custFiles[i]));
+        }
+    }
+
+    @Override
+    public void deleteCustom(int i) {
+        if (i < 0 || i >= custFiles.length) return;
+        int cur = pet.customIndex();
+        try { new File(custFiles[i]).delete(); } catch (Throwable ignore) { }
+        loadCustom();
+        if (pet.isCustomBg()) {
+            if (cur == i) {
+                stopVideo();
+                pet.clearCustomBg();
+            } else if (cur > i) {
+                pet.reselectCustom(cur - 1);
+            }
+        }
+        toast("已删除这个素材");
+    }
+
+    @Override
+    public void stopVideo() {
+        wantVideo = -1;
+        releasePlayer();
+        if (videoView != null) {
+            videoView.setAlpha(0f);
+            videoView.setVisibility(View.INVISIBLE);
+        }
+    }
+
+    private void startVideo(int idx) {
+        wantVideo = idx;
+        if (videoView == null) return;
+        if (narrowNow) return;   // 1/3 分屏时只显示萌宠，不播视频
+        // 必须先把 TextureView 设为可见，系统才会创建 SurfaceTexture
+        videoView.setVisibility(View.VISIBLE);
+        videoView.setAlpha(0f);
+        releasePlayer();
+        if (videoView.getSurfaceTexture() == null) return;   // 等 surface 回调
+        try {
+            AssetFileDescriptor afd = getAssets().openFd("bg" + (idx + 1) + ".mp4");
+            player = new MediaPlayer();
+            player.setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength());
+            afd.close();
+            player.setSurface(new Surface(videoView.getSurfaceTexture()));
+            player.setLooping(true);
+            player.setVolume(0f, 0f);
+            player.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+                @Override public void onPrepared(MediaPlayer mp) {
+                    fitVideo(mp.getVideoWidth(), mp.getVideoHeight());
+                    mp.start();
+                    videoView.setAlpha(1f);
+                }
+            });
+            player.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                @Override public boolean onError(MediaPlayer mp, int what, int extra) {
+                    Log.w(TAG, "video error " + what + "/" + extra);
+                    return true;
+                }
+            });
+            player.prepareAsync();
+        } catch (Throwable e) {
+            Log.w(TAG, "startVideo failed: " + e.getMessage());
+            videoView.setAlpha(0f);
+        }
+    }
+
+    /** 视频等比放大铺满整屏：不变形，多出来的边裁掉 */
+    private void fitVideo(int vw, int vh) {
+        if (vw <= 0 || vh <= 0 || root == null || root.getWidth() == 0) return;
+        float rw = root.getWidth(), rh = root.getHeight();
+        float fit = Math.max(rw / (float) vw, rh / (float) vh);
+        videoView.setPivotX(rw * 0.5f);
+        videoView.setPivotY(rh * 0.5f);
+        videoView.setScaleX(vw * fit / rw);
+        videoView.setScaleY(vh * fit / rh);
+    }
+
+    private void releasePlayer() {
+        if (player != null) {
+            try { player.stop(); } catch (Throwable ignore) { }
+            try { player.release(); } catch (Throwable ignore) { }
+            player = null;
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        releasePlayer();
+        if (uploadServer != null) uploadServer.stop();
+    }
+
+    /* ---------------- 自定义素材（手机扫码传上来的） ---------------- */
+
+    private void loadCustom() {
+        File dir = new File(getFilesDir(), "custom");
+        if (!dir.exists()) dir.mkdirs();
+        File[] fs = dir.listFiles();
+        ArrayList<File> list = new ArrayList<File>();
+        if (fs != null) {
+            for (int k = 0; k < fs.length; k++) {
+                String nm = fs[k].getName();
+                if (fs[k].isFile() && (UploadServer.isVideo(nm) || UploadServer.isImage(nm))) list.add(fs[k]);
+            }
+        }
+        Collections.sort(list, new Comparator<File>() {
+            @Override public int compare(File a, File b) { return a.getName().compareTo(b.getName()); }
+        });
+        int n = list.size();
+        custFiles = new String[n];
+        custNames = new String[n];
+        custTypes = new int[n];
+        for (int k = 0; k < n; k++) {
+            File f = list.get(k);
+            custFiles[k] = f.getAbsolutePath();
+            String nm = f.getName();
+            int us = nm.indexOf('_');
+            String show = us > 0 ? nm.substring(us + 1) : nm;
+            int dot = show.lastIndexOf('.');
+            if (dot > 0) show = show.substring(0, dot);
+            custNames[k] = show;
+            custTypes[k] = UploadServer.isVideo(nm) ? 0 : 1;
+        }
+        if (pet != null) pet.setCustomItems(custNames, custTypes, new Bitmap[n]);
+        loadCustomThumbs();
+    }
+
+    private void loadCustomThumbs() {
+        final int n = custFiles.length;
+        if (n == 0) return;
+        final String[] files = custFiles;
+        final int[] types = custTypes;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                for (int i = 0; i < n; i++) {
+                    final Bitmap b = customThumb(files[i], types[i]);
+                    if (b == null) continue;
+                    final int idx = i;
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            if (pet != null) pet.setCustomThumb(idx, b);
+                        }
+                    });
+                }
+            }
+        }, "cust-thumb").start();
+    }
+
+    private Bitmap customThumb(String path, int type) {
+        if (type == 0) return videoFrame(path);
+        try {
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(path, o);
+            int sc = 1;
+            while (o.outWidth / (sc * 2) >= 480) sc *= 2;
+            BitmapFactory.Options o2 = new BitmapFactory.Options();
+            o2.inSampleSize = sc;
+            return BitmapFactory.decodeFile(path, o2);
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    private Bitmap videoFrame(String path) {
+        MediaMetadataRetriever r = new MediaMetadataRetriever();
+        try {
+            r.setDataSource(path);
+            long dur = 0;
+            try {
+                dur = Long.parseLong(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION));
+            } catch (Throwable ignore) { }
+            long[] times = (dur > 2000)
+                    ? new long[]{dur * 8 / 10, dur * 6 / 10, 12000, dur * 4 / 10, 8000, 6000, 3000}
+                    : new long[]{300, 800, 1200};
+            Bitmap best = null;
+            int bs = -1;
+            for (int k = 0; k < times.length; k++) {
+                if (dur > 0 && times[k] > dur - 150) continue;
+                Bitmap f = frameAt(r, times[k], MediaMetadataRetriever.OPTION_CLOSEST);
+                if (f == null) continue;
+                int sc = brightness(f);
+                if (sc > bs) {
+                    if (best != null && best != f) best.recycle();
+                    best = f;
+                    bs = sc;
+                } else if (best != f) {
+                    f.recycle();
+                }
+                if (bs >= 55) break;
+            }
+            if (best == null) return null;
+            int w = 480;
+            int h = Math.max(1, Math.round(best.getHeight() * (w / (float) best.getWidth())));
+            try {
+                Bitmap out = Bitmap.createScaledBitmap(best, w, h, true);
+                if (out != best) best.recycle();
+                return out;
+            } catch (Throwable e) {
+                return best;
+            }
+        } catch (Throwable e) {
+            return null;
+        } finally {
+            try { r.release(); } catch (Throwable ignore) { }
+        }
+    }
+
+    /** 图片背景按屏宽采样，别把 4K 图整个读进内存 */
+    private Bitmap decodeImage(String path) {
+        try {
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(path, o);
+            int target = (root != null && root.getWidth() > 0) ? root.getWidth() : 2400;
+            int sc = 1;
+            while (o.outWidth / (sc * 2) >= target) sc *= 2;
+            BitmapFactory.Options o2 = new BitmapFactory.Options();
+            o2.inSampleSize = sc;
+            o2.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            return BitmapFactory.decodeFile(path, o2);
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    /** 播手机传上来的视频文件（和内置视频同一套 TextureView 流程） */
+    private void startVideoFile(String path) {
+        if (videoView == null) return;
+        if (narrowNow) return;
+        videoView.setVisibility(View.VISIBLE);
+        videoView.setAlpha(0f);
+        releasePlayer();
+        if (videoView.getSurfaceTexture() == null) return;
+        try {
+            player = new MediaPlayer();
+            player.setDataSource(path);
+            player.setSurface(new Surface(videoView.getSurfaceTexture()));
+            player.setLooping(true);
+            player.setVolume(0f, 0f);
+            player.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
+                @Override public void onPrepared(MediaPlayer mp) {
+                    fitVideo(mp.getVideoWidth(), mp.getVideoHeight());
+                    mp.start();
+                    videoView.setAlpha(1f);
+                }
+            });
+            player.setOnErrorListener(new MediaPlayer.OnErrorListener() {
+                @Override public boolean onError(MediaPlayer mp, int what, int extra) {
+                    toast("这段视频车机放不了，转成 H.264 的 mp4 再传");
+                    return true;
+                }
+            });
+            player.prepareAsync();
+        } catch (Throwable e) {
+            videoView.setAlpha(0f);
+        }
+    }
+
+    /* ---------------- 扫码上传面板 ---------------- */
+
+    private void showUploadPanel() {
+        if (uploadPanel != null) return;
+        String ip = UploadServer.localIp();
+        if (ip == null) {
+            toast("没找到网络，先让车机连上 Wi-Fi 或手机热点");
+            return;
+        }
+        final String url = "http://" + ip + ":" + UP_PORT + "/";
+        if (uploadServer == null) {
+            uploadServer = new UploadServer(this, UP_PORT, new UploadServer.Listener() {
+                @Override public void onUploaded(String fileName) {
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() { loadCustom(); }
+                    });
+                }
+            });
+        }
+        uploadServer.start();
+
+        FrameLayout scrim = new FrameLayout(this);
+        scrim.setBackgroundColor(0xF2100E16);
+        scrim.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { closeUploadPanel(); }
+        });
+        scrim.setClickable(true);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        int pad = dp(26);
+        card.setPadding(pad, pad, pad, pad);
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(0xFFF8F6FF);
+        gd.setCornerRadius(dp(26));
+        card.setBackground(gd);
+        card.setClickable(true);
+
+        TextView t1 = new TextView(this);
+        t1.setText("手机扫码上传");
+        t1.setTextSize(23);
+        t1.setTextColor(0xFF2B2440);
+        t1.setGravity(Gravity.CENTER);
+        card.addView(t1);
+
+        TextView t2 = new TextView(this);
+        t2.setText("手机连同一个 Wi-Fi，扫下面的码");
+        t2.setTextSize(14);
+        t2.setTextColor(0xFF6F6885);
+        t2.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp2.topMargin = dp(8);
+        lp2.bottomMargin = dp(14);
+        card.addView(t2, lp2);
+
+        ImageView qr = new ImageView(this);
+        Bitmap qb = QrUtil.make(url, 480);
+        if (qb != null) {
+            qr.setImageBitmap(qb);
+        } else {
+            toast("二维码没生成出来，直接输下面的网址");
+        }
+        LinearLayout.LayoutParams lp3 = new LinearLayout.LayoutParams(dp(280), dp(280));
+        lp3.gravity = Gravity.CENTER_HORIZONTAL;
+        card.addView(qr, lp3);
+
+        TextView t3 = new TextView(this);
+        t3.setText(url);
+        t3.setTextSize(15);
+        t3.setTextColor(0xFF3B3363);
+        t3.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams lp4 = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp4.topMargin = dp(10);
+        card.addView(t3, lp4);
+
+        TextView t4 = new TextView(this);
+        t4.setText("视频建议 mp4（H.264），图片 jpg / png；传完点下面关闭，就能在「自定义」里看到");
+        t4.setTextSize(12);
+        t4.setTextColor(0xFF7B7490);
+        t4.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams lp5 = new LinearLayout.LayoutParams(dp(400),
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp5.topMargin = dp(10);
+        t4.setLayoutParams(lp5);
+        card.addView(t4);
+
+        TextView close = new TextView(this);
+        close.setText("关闭");
+        close.setTextSize(16);
+        close.setTextColor(0xFFFFFFFF);
+        close.setGravity(Gravity.CENTER);
+        GradientDrawable bd = new GradientDrawable();
+        bd.setColor(0xFF7A6BD6);
+        bd.setCornerRadius(dp(20));
+        close.setBackground(bd);
+        LinearLayout.LayoutParams lp6 = new LinearLayout.LayoutParams(dp(180), dp(46));
+        lp6.topMargin = dp(18);
+        lp6.gravity = Gravity.CENTER_HORIZONTAL;
+        close.setLayoutParams(lp6);
+        close.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { closeUploadPanel(); }
+        });
+        card.addView(close);
+
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.CENTER;
+        scrim.addView(card, lp);
+        root.addView(scrim, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        uploadPanel = scrim;
+    }
+
+    private void closeUploadPanel() {
+        if (uploadPanel != null && root != null) {
+            root.removeView(uploadPanel);
+        }
+        uploadPanel = null;
+        if (uploadServer != null) uploadServer.stop();
+        loadCustom();
+    }
+
+    private int dp(float v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+
+    /** 粗算画面亮度，用来避开黑屏帧 */
+    private static int brightness(Bitmap b) {
+        try {
+            Bitmap t2 = Bitmap.createScaledBitmap(b, 32, 18, false);
+            long sum = 0;
+            for (int y = 0; y < 18; y++) {
+                for (int x = 0; x < 32; x++) {
+                    int c = t2.getPixel(x, y);
+                    sum += (((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF)) / 3;
+                }
+            }
+            if (t2 != b) t2.recycle();
+            return (int) (sum / (32 * 18));
+        } catch (Throwable e) {
+            return -1;   // 算不了就不要让它当封面
+        }
+    }
+
+    /** 抽每段视频的封面做菜单预览图：一张好一张就交给菜单，不用等全部 */
+    private void loadThumbs() {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final int cnt = PetView.VIDEO_COUNT;
+                boolean[] got = new boolean[cnt];
+                for (int i = 0; i < cnt; i++) {
+                    got[i] = postThumb(i);
+                }
+                // 有没抽出来的，歇一下再补一轮
+                boolean miss = false;
+                for (int i = 0; i < cnt; i++) if (!got[i]) miss = true;
+                if (miss) {
+                    try { Thread.sleep(1500); } catch (Throwable ignore) { }
+                    for (int i = 0; i < cnt; i++) if (!got[i]) postThumb(i);
+                }
+            }
+
+            private boolean postThumb(final int i) {
+                final Bitmap b = thumbOf(i);
+                if (b == null) return false;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (pet != null) pet.setVideoThumb(i, b);
+                    }
+                });
+                return true;
+            }
+        }, "thumb").start();
+    }
+
+    /** 一段视频的封面：多个时间点抽帧取最亮的那张，开头黑屏也不会拿到黑图 */
+    private Bitmap thumbOf(int i) {
+        MediaMetadataRetriever r = new MediaMetadataRetriever();
+        try {
+            AssetFileDescriptor afd = getAssets().openFd("bg" + (i + 1) + ".mp4");
+            r.setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength());
+            afd.close();
+            long dur = 0;
+            try {
+                dur = Long.parseLong(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION));
+            } catch (Throwable ignore) { }
+
+            long[] times;
+            if (dur > 2000) {
+                // 从靠后的位置开始取（开头常有黑屏/淡入），再往前兜底
+                times = new long[]{dur * 8 / 10, dur * 6 / 10, 12000, dur * 4 / 10,
+                        10000, 8000, 6000, 3000};
+            } else {
+                times = new long[]{300, 600, 1000, 1500};
+            }
+
+            Bitmap best = null;
+            int bestSc = -1;
+            for (int k = 0; k < times.length; k++) {
+                long t = times[k];
+                if (dur > 0 && t > dur - 150) continue;
+                Bitmap f = frameAt(r, t, MediaMetadataRetriever.OPTION_CLOSEST);
+                if (f == null) continue;
+                int sc = brightness(f);
+                if (sc > bestSc) {
+                    if (best != null && best != f) best.recycle();
+                    best = f;
+                    bestSc = sc;
+                } else if (best != f) {
+                    f.recycle();
+                }
+                if (bestSc >= 55) break;      // 够亮了就用它
+            }
+            if (best == null || bestSc < 10) {   // 还是黑的，退一步用最近关键帧再试
+                if (best != null) { best.recycle(); best = null; }
+                for (int k = 0; k < times.length; k++) {
+                    long t = times[k];
+                    if (dur > 0 && t > dur - 150) continue;
+                    Bitmap f = frameAt(r, t, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                    if (f == null) continue;
+                    int sc = brightness(f);
+                    if (sc > bestSc) {
+                        if (best != null && best != f) best.recycle();
+                        best = f;
+                        bestSc = sc;
+                    } else if (best != f) {
+                        f.recycle();
+                    }
+                    if (bestSc >= 55) break;
+                }
+            }
+            if (best == null) return null;
+            // 缩到 480 宽存着，省内存；缩不了（硬件位图）就先转普通位图再缩
+            int w = 480;
+            int h = Math.max(1, Math.round(best.getHeight() * (w / (float) best.getWidth())));
+            try {
+                Bitmap out = Bitmap.createScaledBitmap(best, w, h, true);
+                if (out != best) best.recycle();
+                return out;
+            } catch (Throwable e) {
+                try {
+                    Bitmap sw = best.copy(Bitmap.Config.ARGB_8888, false);
+                    if (sw != null) {
+                        Bitmap out = Bitmap.createScaledBitmap(sw, w, h, true);
+                        if (out != sw) sw.recycle();
+                        best.recycle();
+                        return out;
+                    }
+                } catch (Throwable ignore) { }
+                return best;
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "thumb " + i + " failed: " + e.getMessage());
+            return null;
+        } finally {
+            try { r.release(); } catch (Throwable ignore) { }
+        }
+    }
+
+    private static Bitmap frameAt(MediaMetadataRetriever r, long ms, int opt) {
+        try {
+            return r.getFrameAtTime(ms * 1000L, opt);
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
 }

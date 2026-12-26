@@ -43,11 +43,12 @@ public class PetView extends View {
     /* 可切换的萌宠：资源 / 名字 / 卡片角标 / 脖子与水平轴归一化位置 */
     private static final int[] PET_RES = {
             R.drawable.pet9, R.drawable.pet2, R.drawable.pet3, R.drawable.pet6, R.drawable.pet7,
-            R.drawable.pet8, R.drawable.pet, R.drawable.pet4, R.drawable.pet5, R.drawable.pet10};
+            R.drawable.pet8, R.drawable.pet, R.drawable.pet4, R.drawable.pet5, R.drawable.pet10,
+            R.drawable.pet11};
     private static final String[] PET_NAME = {"小P", "白云猫", "小柴犬", "小熊猫", "小浣熊",
-            "大熊猫", "噦噦", "噦妹", "噦噦&噦妹", "皮卡丘"};
+            "大熊猫", "噜噜", "噜妹", "噜噜&噜妹", "皮卡丘", "可达鸭"};
     private static final String[] PET_TAG = {"XPENG", "MILK", "CHAI", "PANDA", "RACCOON", "BAMBOO",
-            "SHIZI", "DUCK", "DUO", "PIKA"};
+            "SHIZI", "DUCK", "DUO", "PIKA", "PSYDUCK"};
     private static final float[][] PET_GEO = {
             {0.5000f, 0.5200f},
             {0.5000f, 0.5600f},
@@ -58,6 +59,7 @@ public class PetView extends View {
             {0.4999f, 0.5686f},
             {0.5000f, 0.5750f},
             {0.5000f, 0.5200f},
+            {0.5000f, 0.5600f},
             {0.5000f, 0.5600f}};
     private static RectF[] newRectFs(int n) {
         RectF[] a = new RectF[n];
@@ -90,6 +92,11 @@ public class PetView extends View {
 
     private final Paint petPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    /* 夜间（18:00-06:59）自动压暗背景，白天保持淡紫 */
+    private float bgK = 1f;
+    private int nightMark = -1;
+    private long nightCheckAt = 0L;
+    private int subTone = 0x808B84A6;
     private final Paint tmpPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint partPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint clockPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -114,6 +121,9 @@ public class PetView extends View {
     private float cx, groundY, k, bw, bh;
     private float safeTop = 0f;
     private boolean narrow = false;
+    // 1/3 分屏双击时钟：记录上一次点击，用来判双击
+    private long clockTapAt = 0L;
+    private float clockTapX = 0f, clockTapY = 0f;
     private boolean overlayMode = false;
     private Runnable onLongPress;
     private RadialGradient haloGrad, shadowGrad, floorGrad, vignetteGrad;
@@ -155,6 +165,12 @@ public class PetView extends View {
         pDateK = prefs.getFloat("clk_datek", pDateK);
         petIdx = Math.max(0, Math.min(PET_RES.length - 1, prefs.getInt("idx", 0)));
         applyPet(petIdx);
+        colorIdx = Math.max(0, Math.min(PAL.length - 1, prefs.getInt("bg_color", 0)));
+        videoIdx = Math.max(0, Math.min(VID_NAME.length - 1, prefs.getInt("bg_video", 0)));
+        int bgMode = prefs.getInt("bg_mode", 0);
+        videoBg = bgMode == 1;
+        customBg = bgMode == 2 || bgMode == 3;
+        custIdx = customBg ? prefs.getInt("bg_cust", -1) : -1;
 
         bornAt = SystemClock.uptimeMillis();
         blinkAt = bornAt + 2600;
@@ -187,11 +203,34 @@ public class PetView extends View {
     }
 
     private void switchPet(int i) {
-        if (i < 0 || i >= PET_RES.length || i == petIdx) return;
+        if (i < 0 || i >= PET_RES.length) return;
+        forceSolidBg();
+        if (i == petIdx) {
+            invalidate();
+            return;
+        }
         petIdx = i;
         prefs.edit().putInt("idx", i).apply();
         applyPet(i);
         burstHearts(cx, groundY - bh * 0.55f, 7);
+        invalidate();
+    }
+
+    /** 换萌宠时自动退出视频/图片背景，回到底色（保留上次选的色） */
+    private void forceSolidBg() {
+        boolean custom = customBg;
+        customBg = false;
+        custIdx = -1;
+        if (!videoBg && !custom) return;
+        videoBg = false;
+        setCustomImage(null);
+        prefs.edit().putInt("bg_mode", 0).putInt("bg_color", colorIdx).apply();
+        if (bgHost != null) bgHost.stopVideo();
+        nightMark = -1;
+        nightCheckAt = 0L;
+        bgK = 1f;
+        applyBg();
+        subTone = (colorIdx != 0) ? 0xB4C9C2DE : 0x808B84A6;
         invalidate();
     }
 
@@ -227,7 +266,9 @@ public class PetView extends View {
         if (w <= 0 || h <= 0) return;
 
         // 竖长窗口（1/3 分屏那种）走另一套版式：时钟居顶、萌宠变小并下移
+        boolean wasNarrow = narrow;
         narrow = h > w * 1.12f;
+        if (narrow != wasNarrow && bgHost != null) bgHost.setNarrow(narrow);
         // 1/3 分屏时车机会把自绘状态栏画在窗口顶上，这里留出物理安全区（文档 3.4）
         safeTop = narrow ? statusBarHeightPx() : 0f;
         if (overlayMode) {
@@ -251,13 +292,7 @@ public class PetView extends View {
             groundY = h * 0.935f;
         }
 
-        bgPaint.setShader(new LinearGradient(0, 0, 0, h,
-                new int[]{0xFF9E97C2, 0xFFC0BADD, 0xFFDED9EF, 0xFFF4F2FA, 0xFFE5E0F1, 0xFFCBC5DF},
-                new float[]{0f, 0.22f, 0.45f, 0.63f, 0.84f, 1f}, Shader.TileMode.CLAMP));
-
-        haloGrad = new RadialGradient(cx, groundY - bh * 0.52f, Math.min(w, h) * 0.86f,
-                new int[]{0x3AFFFFFF, 0x12FFFFFF, 0x00FFFFFF},
-                new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP);
+        applyBg();
         shadowGrad = new RadialGradient(0, 0, 1f,
                 new int[]{0x59000000, 0x26000000, 0x00000000},
                 new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP);
@@ -268,10 +303,62 @@ public class PetView extends View {
                 new int[]{0x00000000, 0x00000000, 0x1C000000},
                 new float[]{0f, 0.62f, 1f}, Shader.TileMode.CLAMP);
 
+        applyBg();
+
         // 换宠按钮只在横版大窗出现，1/3 分屏窄窗不加
         btnR = Math.max(dp(44), vh * 0.050f);
         btnCx = dp(26) + btnR;
         btnCy = vh - dp(26) - btnR;
+    }
+
+    /** 按昼夜重建背景渐变与光晕：夜间整体压暗一档，避免晚上开车刺眼 */
+    private void applyBg() {
+        if (vw <= 0 || vh <= 0) return;
+        boolean night = bgK < 0.99f;
+        // 默认淡紫跟随系统深色模式换成深紫；其他方案本身就是暗色，不再变
+        int[] cs = !night ? PAL[colorIdx]
+                : (colorIdx == 0 ? PAL_NIGHT : nightDim(PAL[colorIdx]));
+        bgPaint.setShader(new LinearGradient(0, 0, 0, vh, cs,
+                new float[]{0f, 0.22f, 0.45f, 0.63f, 0.84f, 1f}, Shader.TileMode.CLAMP));
+        int ha1 = night ? 0x22FFFFFF : 0x3AFFFFFF;
+        int ha2 = night ? 0x0AFFFFFF : 0x12FFFFFF;
+        haloGrad = new RadialGradient(cx, groundY - bh * 0.52f, Math.min(vw, vh) * 0.86f,
+                new int[]{ha1, ha2, 0x00FFFFFF},
+                new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP);
+    }
+
+    /** 深色预设夜里再压一档（0.86），和白天拉出差别 */
+    private static int[] nightDim(int[] pal) {
+        int[] out = new int[pal.length];
+        for (int i = 0; i < pal.length; i++) {
+            int c = pal[i];
+            int a = (c >>> 24) & 0xFF;
+            int r = (int) (((c >> 16) & 0xFF) * 0.86f);
+            int g = (int) (((c >> 8) & 0xFF) * 0.86f);
+            int b = (int) ((c & 0xFF) * 0.86f);
+            out[i] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+        return out;
+    }
+
+    /** 颜色亮度 0-255，用来决定叠在上面的文字用深色还是白色 */
+    private static int lumOf(int c) {
+        return (((c >> 16) & 0xFF) * 299 + ((c >> 8) & 0xFF) * 587 + (c & 0xFF) * 114) / 1000;
+    }
+
+    /** 每分钟最多判定一次：18:00 到次日 06:59 算夜间 */
+    private void refreshNight() {
+        if (now - nightCheckAt < 2000L) return;
+        nightCheckAt = now;
+        int mode = getResources().getConfiguration().uiMode
+                & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+        boolean night = mode == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+        int mark = night ? 1 : 0;
+        if (mark == nightMark) return;
+        nightMark = mark;
+        bgK = night ? 0.68f : 1f;
+        subTone = (night || colorIdx != 0) ? 0xB4C9C2DE : 0x808B84A6;
+        applyBg();
     }
 
     /* ---------------- 交互 ---------------- */
@@ -300,6 +387,10 @@ public class PetView extends View {
                 return true;
             case MotionEvent.ACTION_UP:
                 float dur = SystemClock.uptimeMillis() - downAt;
+                if (bgMenuOpen) {
+                    handleBgTap(e.getX(), e.getY());
+                    return true;
+                }
                 if (tunerOpen) {
                     handleTunerTap(e.getX(), e.getY());
                     return true;
@@ -310,9 +401,30 @@ public class PetView extends View {
                 }
                 if (!overlayMode && !narrow && btnR > 0
                         && Math.hypot(e.getX() - btnCx, e.getY() - btnCy) <= btnR * 1.5f) {
-                    pickerOpen = true;
+                    bgMenuOpen = true;
+                    bgPage = PG_TOP;
+                    pickerOpen = false;
+                    tunerOpen = false;
                     invalidate();
                     return true;
+                }
+                if (!overlayMode && narrow && dur < 600
+                        && Math.hypot(e.getX() - downX, e.getY() - downY) < dp(40)
+                        && inNarrowClock(e.getX(), e.getY())) {
+                    long tn = SystemClock.uptimeMillis();
+                    if (clockTapAt > 0L && tn - clockTapAt < 460L
+                            && Math.hypot(e.getX() - clockTapX, e.getY() - clockTapY) < dp(140)) {
+                        clockTapAt = 0L;
+                        bgMenuOpen = true;
+                        bgPage = PG_PETS;
+                        pickerOpen = false;
+                        tunerOpen = false;
+                        invalidate();
+                        return true;
+                    }
+                    clockTapAt = tn;
+                    clockTapX = e.getX();
+                    clockTapY = e.getY();
                 }
                 if (Math.hypot(e.getX() - downX, e.getY() - downY) < dp(40)) {
                     if (dur >= 900) {
@@ -347,6 +459,7 @@ public class PetView extends View {
     @Override
     protected void onDraw(Canvas c) {
         now = SystemClock.uptimeMillis();
+        refreshNight();
         float dt = firstFrame ? 0.016f : Math.min(0.05f, (now - lastDraw) / 1000f);
         lastDraw = now;
         firstFrame = false;
@@ -389,6 +502,15 @@ public class PetView extends View {
     /* ---------------- 绘制 ---------------- */
 
     private void drawScene(Canvas c, float t) {
+        boolean custVideo = customBg && custIdx >= 0 && custIdx < custType.length && custType[custIdx] == 0;
+        boolean custPic = customBg && custImage != null && !custImage.isRecycled();
+        if (!overlayMode && !narrow && (videoBg || custVideo || custPic)) {
+            if (custPic) drawCover(c, custImage);
+            drawClock(c);
+            drawSwitchButton(c);
+            if (bgMenuOpen) drawBgMenu(c);
+            return;
+        }
         if (!overlayMode) {
             c.drawRect(0, 0, vw, vh, bgPaint);
             tmpPaint.setShader(haloGrad);
@@ -484,6 +606,7 @@ public class PetView extends View {
             // 左下角换宠按钮：只在横版大窗出现，1/3 分屏窄窗不画
             if (!narrow) drawSwitchButton(c);
             if (pickerOpen && !narrow) drawPicker(c);
+            if (bgMenuOpen) drawBgMenu(c);
             if (tunerOpen && !narrow) drawTuner(c);
         }
     }
@@ -596,6 +719,89 @@ public class PetView extends View {
                 c.drawText(PET_TAG[i], l + cardW * 0.5f, top + cardH - vh * 0.009f, tmpPaint);
                 tmpPaint.setTextAlign(Paint.Align.LEFT);
             }
+        }
+        tmpPaint.setTextAlign(Paint.Align.LEFT);
+    }
+
+    /** 1/3 分屏里双击时钟的命中区（表盘 + 日期那一块） */
+    private boolean inNarrowClock(float x, float y) {
+        return x >= 0f && x <= vw && y >= safeTop && y <= safeTop + vh * 0.455f;
+    }
+
+    /** 1/3 分屏双击时钟弹出的面板：只有定制萌宠，3 列网格排满 */
+    private void drawPickerNarrow(Canvas c) {
+        tmpPaint.setShader(null);
+        tmpPaint.setStyle(Paint.Style.FILL);
+        // 窄窗底下是浅色渐变，压得比大窗更黑，白字才看得清
+        tmpPaint.setColor(0xD912101C);
+        c.drawRect(0, 0, vw, vh, tmpPaint);
+
+        tmpPaint.setTextAlign(Paint.Align.CENTER);
+        tmpPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        tmpPaint.setTextSize(vh * 0.026f);
+        tmpPaint.setColor(0xF5FFFFFF);
+        c.drawText("定制萌宠", vw * 0.5f, vh * 0.070f, tmpPaint);
+        tmpPaint.setTextSize(vh * 0.018f);
+        tmpPaint.setColor(0xB3FFFFFF);
+        c.drawText("点一只换上，点空白关闭", vw * 0.5f, vh * 0.070f + vh * 0.033f, tmpPaint);
+
+        int cols = 3;
+        int n = PET_RES.length;
+        int rows = (n + cols - 1) / cols;
+        float gap = dp(10);
+        float cardW = (vw * 0.92f - (cols - 1) * gap) / cols;
+        float cardH = cardW * 1.22f;
+        float areaTop = vh * 0.150f, areaBottom = vh * 0.975f;
+        float availH = areaBottom - areaTop;
+        float needH = rows * cardH + (rows - 1) * gap;
+        if (needH > availH) {
+            float kk = (availH - (rows - 1) * gap) / (rows * cardH);
+            cardW *= kk;
+            cardH *= kk;
+            needH = rows * cardH + (rows - 1) * gap;
+        }
+        float x0 = (vw - (cols * cardW + (cols - 1) * gap)) * 0.5f;
+        float y0 = areaTop + Math.max(0f, (availH - needH) * 0.5f);
+
+        float nameSize = Math.min(vh * 0.019f, cardW * 0.19f);
+        float tagSize = Math.min(vh * 0.0125f, cardW * 0.12f);
+
+        for (int i = 0; i < n; i++) {
+            int r = i / cols, col = i % cols;
+            float l = x0 + col * (cardW + gap);
+            float top = y0 + r * (cardH + gap);
+            cardRect[i].set(l, top, l + cardW, top + cardH);
+            boolean sel = (i == petIdx);
+
+            tmpPaint.setStyle(Paint.Style.FILL);
+            tmpPaint.setColor(sel ? 0x5CFFFFFF : 0x2BFFFFFF);
+            c.drawRoundRect(cardRect[i], dp(14), dp(14), tmpPaint);
+            tmpPaint.setStyle(Paint.Style.STROKE);
+            tmpPaint.setStrokeWidth(sel ? dp(2.2f) : dp(1.1f));
+            tmpPaint.setColor(sel ? 0xFFFFFFFF : 0x59FFFFFF);
+            c.drawRoundRect(cardRect[i], dp(14), dp(14), tmpPaint);
+            tmpPaint.setStyle(Paint.Style.FILL);
+
+            Bitmap b = petBmps[i];
+            if (b != null && !b.isRecycled()) {
+                float boxW = cardW * 0.82f, boxH = cardH * 0.60f;
+                float sc = Math.min(boxW / b.getWidth(), boxH / b.getHeight());
+                float dw = b.getWidth() * sc, dh = b.getHeight() * sc;
+                float dl = l + (cardW - dw) * 0.5f;
+                float dt = top + cardH * 0.055f + (boxH - dh) * 0.5f;
+                dst.set(dl, dt, dl + dw, dt + dh);
+                c.drawBitmap(b, null, dst, petPaint);
+            }
+
+            tmpPaint.setTextAlign(Paint.Align.CENTER);
+            tmpPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            tmpPaint.setTextSize(nameSize);
+            tmpPaint.setColor(0xFFFFFFFF);
+            c.drawText(PET_NAME[i], l + cardW * 0.5f, top + cardH - cardH * 0.115f, tmpPaint);
+            tmpPaint.setTextSize(tagSize);
+            tmpPaint.setColor(sel ? 0xCCFFFFFF : 0x8CFFFFFF);
+            c.drawText(PET_TAG[i], l + cardW * 0.5f, top + cardH - cardH * 0.035f, tmpPaint);
+            tmpPaint.setTextAlign(Paint.Align.LEFT);
         }
         tmpPaint.setTextAlign(Paint.Align.LEFT);
     }
@@ -797,7 +1003,7 @@ public class PetView extends View {
             clockPaint.setStyle(Paint.Style.FILL);
             clockPaint.setColor(0xCCFFFFFF);
             if (cuteFace != null) clockPaint.setTypeface(cuteFace);
-            clockSubPaint.setColor(0x808B84A6);
+            clockSubPaint.setColor(subTone);
             clockSubPaint.setTextSize(vh * 0.038f * (pDateK / 0.414f));
             clockSubPaint.setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD));
             c.drawText(clockMain, margin, baseline, clockPaint);
@@ -1002,4 +1208,640 @@ public class PetView extends View {
         }
         return 90f;
     }
+
+    /* ---------------- 自定义按键：三级菜单 ---------------- */
+
+    private static final int[][] PAL = {
+            {0xFF9E97C2, 0xFFC0BADD, 0xFFDED9EF, 0xFFF4F2FA, 0xFFE5E0F1, 0xFFCBC5DF},
+            {0xFF2C4662, 0xFF3F5A78, 0xFF6E93B2, 0xFF8CAAC5, 0xFF62809E, 0xFF425C78},
+            {0xFF101012, 0xFF161619, 0xFF1C1C20, 0xFF222226, 0xFF1D1D21, 0xFF141417},
+            {0xFF1C1614, 0xFF261E1A, 0xFF302621, 0xFF3A2E28, 0xFF312722, 0xFF221B18}};
+    private static final String[] PAL_NAME = {"薰衣草雾", "深空蓝灰", "石墨黑", "暖咖灰"};
+    /** 薰衣草雾到晚上的样子（原来是独立一套「深夜紫」，跟它的夜间版重复，已并进来） */
+    private static final int[] PAL_NIGHT = {0xFF1A172A, 0xFF221E38, 0xFF2A2545, 0xFF312B50, 0xFF2A2544, 0xFF1D1A30};
+
+    /** 三段视频：0=bg1 真新镇, 1=bg2 圣诞节, 2=bg3 盖欧卡 */
+    private static final String[] VID_NAME = {"真新镇", "盖欧卡", "耿鬼富士山", "小智骑单车",
+            "圣诞节", "冰天雪地", "冬日限定"};
+    /** 视频总数（assets/bgN.mp4 的个数） */
+    public static final int VIDEO_COUNT = VID_NAME.length;
+    private static final String[] GRP_NAME = {"宝可梦", "噜噜&噜妹", "自定义"};
+    /** 每个分组里放哪几段视频（下标对应 VID_NAME / assets 的 bgN.mp4） */
+    private static final int[][] VID_GROUP = {{0, 1, 2, 3}, {4, 5, 6}, {}};
+
+    private static final int PG_TOP = 0;      // 自定义背景 / 定制萌宠
+    private static final int PG_WALL = 1;     // 宝可梦 / 噜噜&噜妹 / 自定义
+    private static final int PG_VIDEOS = 2;   // 某个分组下的视频
+    private static final int PG_PETROOT = 3;  // 萌宠 / 背景
+    private static final int PG_PETS = 4;     // 萌宠网格
+    private static final int PG_COLOR = 5;    // 纯色
+
+    private int colorIdx = 0;
+    private int videoIdx = 0;
+    private int videoGroup = 0;
+    private boolean videoBg = false;
+
+    /* ---- 手机上传的自定义素材（名字/类型/缩略图由 Activity 维护） ---- */
+    private String[] custName = new String[0];
+    private int[] custType = new int[0];          // 0=视频 1=图片
+    private Bitmap[] custThumb = new Bitmap[0];
+    private boolean customBg = false;             // 当前背景是自定义素材
+    private int custIdx = -1;
+    private Bitmap custImage = null;              // 自定义图片背景
+
+    private boolean bgMenuOpen = false;
+    private int bgPage = PG_TOP;
+    private final RectF[] bgRect = newRectFs(24);
+    private final RectF[] delRect = newRectFs(16);
+
+    /** 视频由 Activity 侧的播放器负责，这里只发指令 */
+    public interface BgHost {
+        void playVideo(int i);
+        void stopVideo();
+        void setNarrow(boolean narrow);
+        /** 打开扫码上传面板 */
+        void openUpload();
+        /** 用第 i 个自定义素材（视频或图片）当背景 */
+        void playCustom(int i);
+        /** 删掉第 i 个自定义素材 */
+        void deleteCustom(int i);
+    }
+    private BgHost bgHost;
+    public void setBgHost(BgHost h) { bgHost = h; }
+
+    /** 视频首帧缩略图，由 Activity 抽帧后回填 */
+    private final Bitmap[] vidThumb = new Bitmap[VID_NAME.length];
+
+    public void setVideoThumbs(Bitmap[] b) {
+        if (b == null) return;
+        for (int i = 0; i < vidThumb.length && i < b.length; i++) vidThumb[i] = b[i];
+        invalidate();
+    }
+
+    /** 抽好一张就回填一张，不用等全部抽完 */
+    public void setVideoThumb(int i, Bitmap b) {
+        if (b == null || i < 0 || i >= vidThumb.length) return;
+        Bitmap old = vidThumb[i];
+        vidThumb[i] = b;
+        if (old != null && old != b) old.recycle();
+        invalidate();
+    }
+    public boolean isVideoBg() { return videoBg; }
+    public int videoIndex() { return videoIdx; }
+
+    /* ---------------- 自定义素材 ---------------- */
+
+    public void setCustomItems(String[] names, int[] types, Bitmap[] thumbs) {
+        custName = (names == null) ? new String[0] : names;
+        custType = (types == null) ? new int[0] : types;
+        custThumb = (thumbs == null) ? new Bitmap[0] : thumbs;
+        if (custIdx >= custName.length) custIdx = -1;
+        invalidate();
+    }
+
+    /** 缩略图一张好一张就回填 */
+    public void setCustomThumb(int i, Bitmap b) {
+        if (b == null || i < 0 || i >= custThumb.length) return;
+        Bitmap old = custThumb[i];
+        if (old == b) return;
+        custThumb[i] = b;
+        if (old != null && !old.isRecycled()) old.recycle();
+        invalidate();
+    }
+
+    public void setCustomImage(Bitmap b) {
+        Bitmap old = custImage;
+        custImage = b;
+        if (old != null && old != b && !old.isRecycled()) old.recycle();
+        invalidate();
+    }
+
+    public boolean isCustomBg() { return customBg; }
+    public int customIndex() { return custIdx; }
+    public boolean isCustomVideo() {
+        return customBg && custIdx >= 0 && custIdx < custType.length && custType[custIdx] == 0;
+    }
+
+    private void chooseCustom(int i) {
+        if (i < 0 || i >= custName.length) return;
+        customBg = true;
+        videoBg = false;
+        custIdx = i;
+        if (custType[i] == 1) setCustomImage(null);   // 图片由 Activity 解码后回填
+        prefs.edit().putInt("bg_mode", custType[i] == 0 ? 2 : 3).putInt("bg_cust", i).apply();
+        if (bgHost != null) bgHost.playCustom(i);
+        bgMenuOpen = false;
+        bgPage = PG_TOP;
+        invalidate();
+    }
+
+    /** 删了别的素材后，序号往前挪了一位 */
+    public void reselectCustom(int i) {
+        if (i < 0 || i >= custName.length) {
+            clearCustomBg();
+            return;
+        }
+        customBg = true;
+        videoBg = false;
+        custIdx = i;
+        if (custType[i] == 1) setCustomImage(null);
+        prefs.edit().putInt("bg_mode", custType[i] == 0 ? 2 : 3).putInt("bg_cust", i).apply();
+        if (bgHost != null) bgHost.playCustom(i);
+        invalidate();
+    }
+
+    public void clearCustomBg() {
+        customBg = false;
+        custIdx = -1;
+        videoBg = false;
+        setCustomImage(null);
+        colorIdx = 0;
+        prefs.edit().putInt("bg_mode", 0).putInt("bg_color", 0).apply();
+        if (bgHost != null) bgHost.stopVideo();
+        nightMark = -1;
+        nightCheckAt = 0L;
+        bgK = 1f;
+        applyBg();
+        subTone = 0x808B84A6;
+        invalidate();
+    }
+
+    /** 整屏铺满、不变形，多出来的裁掉 */
+    private void drawCover(Canvas c, Bitmap b) {
+        float s = Math.max(vw / (float) b.getWidth(), vh / (float) b.getHeight());
+        float w = b.getWidth() * s, h = b.getHeight() * s;
+        c.drawBitmap(b, null, new RectF((vw - w) * 0.5f, (vh - h) * 0.5f,
+                (vw + w) * 0.5f, (vh + h) * 0.5f), petPaint);
+    }
+
+    /** 自定义分组的卡片：素材 + 最后一张「扫码上传」 */
+    private void drawCustomCards(Canvas c, float cy) {
+        int cnt = custName.length;
+        int n = cnt + 1;
+        float gap = dp(22);
+        float cw = Math.min(vw * 0.24f, vh * 0.44f);
+        cw = Math.min(cw, (vw * 0.92f - (n - 1) * gap) / n);
+        float ch = cw * 0.60f;
+        float totalW = n * cw + (n - 1) * gap;
+        float x0 = (vw - totalW) * 0.5f;
+        float top = cy - ch * 0.5f;
+        for (int i = 0; i < n; i++) {
+            float l = x0 + i * (cw + gap);
+            bgRect[i].set(l, top, l + cw, top + ch);
+            if (i >= delRect.length) delRect[delRect.length - 1].setEmpty();
+            if (i < delRect.length) delRect[i].setEmpty();
+
+            if (i == cnt) {   // 上传入口
+                tmpPaint.setStyle(Paint.Style.FILL);
+                tmpPaint.setColor(0x26FFFFFF);
+                c.drawRoundRect(bgRect[i], dp(16), dp(16), tmpPaint);
+                tmpPaint.setStyle(Paint.Style.STROKE);
+                tmpPaint.setStrokeWidth(dp(1.6f));
+                tmpPaint.setColor(0x8CFFFFFF);
+                c.drawRoundRect(bgRect[i], dp(16), dp(16), tmpPaint);
+                tmpPaint.setStyle(Paint.Style.FILL);
+                tmpPaint.setTextSize(Math.min(vh * 0.062f, cw * 0.28f));
+                tmpPaint.setColor(0xF2FFFFFF);
+                c.drawText("＋", l + cw * 0.5f, top + ch * 0.50f, tmpPaint);
+                tmpPaint.setTextSize(Math.min(vh * 0.025f, cw * 0.12f));
+                tmpPaint.setColor(0xCCFFFFFF);
+                c.drawText("扫码上传", l + cw * 0.5f, top + ch - dp(12), tmpPaint);
+                continue;
+            }
+
+            boolean sel = customBg && i == custIdx;
+            tmpPaint.setStyle(Paint.Style.FILL);
+            tmpPaint.setColor(0x33FFFFFF);
+            c.drawRoundRect(bgRect[i], dp(16), dp(16), tmpPaint);
+            Bitmap th = (i < custThumb.length) ? custThumb[i] : null;
+            if (th != null && !th.isRecycled()) {
+                Path clip = new Path();
+                clip.addRoundRect(bgRect[i], dp(16), dp(16), Path.Direction.CW);
+                c.save();
+                c.clipPath(clip);
+                float ts = Math.max(cw / th.getWidth(), ch / th.getHeight());
+                float tw = th.getWidth() * ts, thh = th.getHeight() * ts;
+                c.drawBitmap(th, null, new RectF(l + (cw - tw) * 0.5f, top + (ch - thh) * 0.5f,
+                        l + (cw + tw) * 0.5f, top + (ch + thh) * 0.5f), petPaint);
+                tmpPaint.setColor(0x50000000);
+                c.drawRect(bgRect[i], tmpPaint);
+                c.restore();
+            }
+            if (custType[i] == 0) {   // 视频给个播放三角
+                float pcx = l + cw * 0.5f, pcy = top + ch * 0.42f, pr = Math.min(cw, ch) * 0.15f;
+                tmpPaint.setColor(0xE6FFFFFF);
+                Path tri = new Path();
+                tri.moveTo(pcx - pr * 0.62f, pcy - pr);
+                tri.lineTo(pcx + pr * 0.85f, pcy);
+                tri.lineTo(pcx - pr * 0.62f, pcy + pr);
+                tri.close();
+                c.drawPath(tri, tmpPaint);
+            }
+            tmpPaint.setStyle(Paint.Style.STROKE);
+            tmpPaint.setStrokeWidth(sel ? dp(2.6f) : dp(1.2f));
+            tmpPaint.setColor(sel ? 0xFFFFFFFF : 0x59FFFFFF);
+            c.drawRoundRect(bgRect[i], dp(16), dp(16), tmpPaint);
+            tmpPaint.setStyle(Paint.Style.FILL);
+            tmpPaint.setTextSize(Math.min(vh * 0.028f, cw * 0.13f));
+            tmpPaint.setColor(0xFFFFFFFF);
+            String nm = custName[i];
+            if (nm.length() > 7) nm = nm.substring(0, 7);
+            c.drawText(nm, l + cw * 0.5f, top + ch - dp(12), tmpPaint);
+
+            // 右上角删除键
+            float r = Math.min(cw, ch) * 0.105f;
+            float dcx = l + cw - r - dp(7), dcy = top + r + dp(7);
+            tmpPaint.setColor(0x8C000000);
+            c.drawCircle(dcx, dcy, r, tmpPaint);
+            tmpPaint.setColor(0xF2FFFFFF);
+            tmpPaint.setTextSize(r * 1.45f);
+            c.drawText("×", dcx, dcy + r * 0.52f, tmpPaint);
+            if (i < delRect.length) {
+                delRect[i].set(dcx - r * 1.5f, dcy - r * 1.5f, dcx + r * 1.5f, dcy + r * 1.5f);
+            }
+        }
+    }
+
+    private void chooseColor(int i) {
+        colorIdx = i;
+        videoBg = false;
+        prefs.edit().putInt("bg_mode", 0).putInt("bg_color", i).apply();
+        if (bgHost != null) bgHost.stopVideo();
+        nightMark = -1;
+        nightCheckAt = 0L;
+        bgK = 1f;
+        applyBg();
+        subTone = (colorIdx != 0) ? 0xB4C9C2DE : 0x808B84A6;
+        bgMenuOpen = false;
+        bgPage = PG_TOP;
+        invalidate();
+    }
+
+    private void chooseVideo(int i) {
+        videoIdx = i;
+        videoBg = true;
+        prefs.edit().putInt("bg_mode", 1).putInt("bg_video", i).apply();
+        if (bgHost != null) bgHost.playVideo(i);
+        bgMenuOpen = false;
+        bgPage = PG_TOP;
+        invalidate();
+    }
+
+    private int pageParent(int p) {
+        if (p == PG_WALL || p == PG_PETROOT) return PG_TOP;
+        if (p == PG_VIDEOS) return PG_WALL;
+        if (p == PG_PETS || p == PG_COLOR) return PG_PETROOT;
+        return -1;
+    }
+
+    private void handleBgTap(float x, float y) {
+        if (narrow) {
+            for (int i = 0; i < PET_RES.length; i++) {
+                if (cardRect[i].contains(x, y)) {
+                    switchPet(i);
+                    bgMenuOpen = false;
+                    bgPage = PG_TOP;
+                    invalidate();
+                    return;
+                }
+            }
+            bgMenuOpen = false;
+            bgPage = PG_TOP;
+            invalidate();
+            return;
+        }
+        if (bgPage != PG_TOP && bgRect[7].contains(x, y)) {
+            bgPage = pageParent(bgPage);
+            invalidate();
+            return;
+        }
+        if (bgPage == PG_PETS) {
+            for (int i = 0; i < PET_RES.length; i++) {
+                if (cardRect[i].contains(x, y)) {
+                    switchPet(i);
+                    bgMenuOpen = false;
+                    bgPage = PG_TOP;
+                    return;
+                }
+            }
+        } else {
+            if (bgPage == PG_VIDEOS && videoGroup == 2 && bgHost != null) {
+                for (int i = 0; i < custName.length && i < delRect.length; i++) {
+                    if (!delRect[i].isEmpty() && delRect[i].contains(x, y)) {
+                        if (i < custThumb.length) custThumb[i] = null;
+                        bgHost.deleteCustom(i);
+                        return;
+                    }
+                }
+            }
+            int n = pageCount();
+            for (int i = 0; i < n; i++) {
+                if (bgRect[i].contains(x, y)) {
+                    onPageTap(i);
+                    return;
+                }
+            }
+        }
+        if (bgPage == PG_TOP) {
+            bgMenuOpen = false;
+        } else {
+            bgPage = pageParent(bgPage);
+        }
+        invalidate();
+    }
+
+    private int pageCount() {
+        switch (bgPage) {
+            case PG_TOP:
+            case PG_PETROOT: return 2;
+            case PG_WALL: return GRP_NAME.length;
+            case PG_VIDEOS: return videoGroup == 2 ? (custName.length + 1) : VID_GROUP[videoGroup].length;
+            case PG_COLOR: return PAL.length;
+        }
+        return 0;
+    }
+
+    private void onPageTap(int i) {
+        if (bgPage == PG_TOP) {
+            bgPage = (i == 0) ? PG_WALL : PG_PETROOT;
+        } else if (bgPage == PG_WALL) {
+            videoGroup = i;
+            bgPage = PG_VIDEOS;
+        } else if (bgPage == PG_VIDEOS) {
+            if (videoGroup == 2) {
+                if (i >= custName.length) {
+                    if (bgHost != null) bgHost.openUpload();
+                } else {
+                    chooseCustom(i);
+                }
+                return;
+            }
+            chooseVideo(VID_GROUP[videoGroup][i]);
+            return;
+        } else if (bgPage == PG_PETROOT) {
+            bgPage = (i == 0) ? PG_PETS : PG_COLOR;
+        } else if (bgPage == PG_COLOR) {
+            chooseColor(i);
+            return;
+        }
+        invalidate();
+    }
+
+    private String pageTitle() {
+        switch (bgPage) {
+            case PG_TOP: return "自定义按键";
+            case PG_WALL: return "自定义背景";
+            case PG_VIDEOS: return GRP_NAME[videoGroup];
+            case PG_PETROOT: return "定制萌宠";
+            case PG_PETS: return "萌宠";
+            case PG_COLOR: return "背景";
+        }
+        return "";
+    }
+
+    private String pageHint() {
+        switch (bgPage) {
+            case PG_TOP: return videoBg ? ("当前：自定义背景 · " + VID_NAME[videoIdx])
+                    : ("当前：纯色 " + PAL_NAME[colorIdx]);
+            case PG_WALL: return "选一个背景来源";
+            case PG_VIDEOS: return videoGroup == 2
+                    ? "扫码传视频或图片，点卡片就用，点右上角 × 删除"
+                    : (pageCount() == 0 ? "这里还没有素材" : "点一下，视频循环播放（不放萌宠）");
+            case PG_PETROOT: return "换萌宠，或换纯色背景";
+            case PG_PETS: return "点一只换上，点空白返回";
+            case PG_COLOR: return "左半边白天、右半边晚上，选一个用";
+        }
+        return "";
+    }
+
+    private void drawBack(Canvas c) {
+        float hh = vh * 0.070f;
+        float ww = vh * 0.150f;
+        float l = vw * 0.020f, t = vh * 0.020f;
+        bgRect[7].set(l, t, l + ww, t + hh);
+        tmpPaint.setStyle(Paint.Style.FILL);
+        tmpPaint.setColor(0x40FFFFFF);
+        c.drawRoundRect(bgRect[7], dp(14), dp(14), tmpPaint);
+        tmpPaint.setTextAlign(Paint.Align.CENTER);
+        tmpPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        tmpPaint.setTextSize(vh * 0.030f);
+        tmpPaint.setColor(0xFFFFFFFF);
+        c.drawText("返回", l + ww * 0.5f, t + hh * 0.66f, tmpPaint);
+    }
+
+    private void drawCards(Canvas c, String[] names, float cw, float ch, float gap, float cy) {
+        int n = names.length;
+        float totalW = n * cw + (n - 1) * gap;
+        float x0 = (vw - totalW) * 0.5f;
+        float top = cy - ch * 0.5f;
+        for (int i = 0; i < n; i++) {
+            float l = x0 + i * (cw + gap);
+            bgRect[i].set(l, top, l + cw, top + ch);
+            tmpPaint.setStyle(Paint.Style.FILL);
+            tmpPaint.setColor(0x3DFFFFFF);
+            c.drawRoundRect(bgRect[i], dp(18), dp(18), tmpPaint);
+            tmpPaint.setStyle(Paint.Style.STROKE);
+            tmpPaint.setStrokeWidth(dp(1.6f));
+            tmpPaint.setColor(0x8CFFFFFF);
+            c.drawRoundRect(bgRect[i], dp(18), dp(18), tmpPaint);
+            tmpPaint.setStyle(Paint.Style.FILL);
+            tmpPaint.setTextSize(vh * 0.030f);
+            tmpPaint.setColor(0xFFFFFFFF);
+            c.drawText(names[i], l + cw * 0.5f, top + ch * 0.60f, tmpPaint);
+        }
+    }
+
+    private void drawBgMenu(Canvas c) {
+        // 1/3 分屏：双击时钟只弹「定制萌宠」，没有自定义背景
+        if (narrow) {
+            drawPickerNarrow(c);
+            return;
+        }
+        tmpPaint.setShader(null);
+        tmpPaint.setStyle(Paint.Style.FILL);
+        // 纯色页先把底色铺不透明，免得背后那只大萌宠透过来把色卡搅浑
+        if (bgPage == PG_COLOR) {
+            c.drawRect(0, 0, vw, vh, bgPaint);
+            tmpPaint.setShader(haloGrad);
+            c.drawRect(0, 0, vw, vh, tmpPaint);
+            tmpPaint.setShader(null);
+        }
+        // 纯色页只轻轻压暗，让五套色本身的明暗差看得出来
+        tmpPaint.setColor(bgPage == PG_COLOR ? 0x3312101C : 0x9E12101C);
+        c.drawRect(0, 0, vw, vh, tmpPaint);
+
+        tmpPaint.setTextAlign(Paint.Align.CENTER);
+        tmpPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        tmpPaint.setTextSize(vh * 0.033f);
+        tmpPaint.setColor(0xF5FFFFFF);
+        c.drawText(pageTitle(), vw * 0.5f, vh * 0.115f, tmpPaint);
+        tmpPaint.setTextSize(vh * 0.021f);
+        tmpPaint.setColor(0xB3FFFFFF);
+        String h = pageHint();
+        if (h.length() > 0) c.drawText(h, vw * 0.5f, vh * 0.115f + vh * 0.045f, tmpPaint);
+
+        if (bgPage != PG_TOP) drawBack(c);
+
+        // 视频多于 3 段时整排下移，避开左上角时钟
+        float cy = (bgPage == PG_VIDEOS && pageCount() >= 3) ? vh * 0.60f : vh * 0.48f;
+        if (bgPage == PG_TOP) {
+            float cw = Math.min(vw * 0.26f, vh * 0.52f);
+            drawCards(c, new String[]{"自定义背景", "定制萌宠"}, cw, cw * 0.50f, dp(28), cy);
+        } else if (bgPage == PG_WALL) {
+            float cw = Math.min(vw * 0.22f, vh * 0.46f);
+            drawCards(c, GRP_NAME, cw, cw * 0.55f, dp(22), cy);
+        } else if (bgPage == PG_PETROOT) {
+            float cw = Math.min(vw * 0.26f, vh * 0.52f);
+            drawCards(c, new String[]{"萌宠", "背景"}, cw, cw * 0.50f, dp(28), cy);
+        } else if (bgPage == PG_VIDEOS && videoGroup == 2) {
+            drawCustomCards(c, cy);
+        } else if (bgPage == PG_VIDEOS) {
+            int n = pageCount();
+            if (n == 0) {
+                tmpPaint.setTextSize(vh * 0.028f);
+                tmpPaint.setColor(0x80FFFFFF);
+                c.drawText("还没有素材，下次把视频放进来", vw * 0.5f, cy, tmpPaint);
+            } else {
+                float gap = dp(22);
+                float cw = Math.min(vw * 0.24f, vh * 0.44f);
+                cw = Math.min(cw, (vw * 0.92f - (n - 1) * gap) / n);
+                float ch = cw * 0.60f;
+                float totalW = n * cw + (n - 1) * gap;
+                float x0 = (vw - totalW) * 0.5f;
+                float top = cy - ch * 0.5f;
+                for (int i = 0; i < n; i++) {
+                    int vi = VID_GROUP[videoGroup][i];
+                    float l = x0 + i * (cw + gap);
+                    bgRect[i].set(l, top, l + cw, top + ch);
+                    boolean sel = videoBg && vi == videoIdx;
+                    tmpPaint.setStyle(Paint.Style.FILL);
+                    tmpPaint.setColor(0x33FFFFFF);
+                    c.drawRoundRect(bgRect[i], dp(16), dp(16), tmpPaint);
+                    // 首帧预览
+                    Bitmap th = (vi < vidThumb.length) ? vidThumb[vi] : null;
+                    if (th != null && !th.isRecycled()) {
+                        Path clip = new Path();
+                        clip.addRoundRect(bgRect[i], dp(16), dp(16), Path.Direction.CW);
+                        c.save();
+                        c.clipPath(clip);
+                        float ts = Math.max(cw / th.getWidth(), ch / th.getHeight());
+                        float tw = th.getWidth() * ts, thh = th.getHeight() * ts;
+                        c.drawBitmap(th, null, new RectF(l + (cw - tw) * 0.5f, top + (ch - thh) * 0.5f,
+                                l + (cw + tw) * 0.5f, top + (ch + thh) * 0.5f), petPaint);
+                        tmpPaint.setColor(0x50000000);
+                        c.drawRect(bgRect[i], tmpPaint);
+                        c.restore();
+                    }
+                    float pcx = l + cw * 0.5f, pcy = top + ch * 0.42f, pr = Math.min(cw, ch) * 0.15f;
+                    tmpPaint.setColor(0xE6FFFFFF);
+                    Path tri = new Path();
+                    tri.moveTo(pcx - pr * 0.62f, pcy - pr);
+                    tri.lineTo(pcx + pr * 0.85f, pcy);
+                    tri.lineTo(pcx - pr * 0.62f, pcy + pr);
+                    tri.close();
+                    c.drawPath(tri, tmpPaint);
+                    tmpPaint.setStyle(Paint.Style.STROKE);
+                    tmpPaint.setStrokeWidth(sel ? dp(2.6f) : dp(1.2f));
+                    tmpPaint.setColor(sel ? 0xFFFFFFFF : 0x59FFFFFF);
+                    c.drawRoundRect(bgRect[i], dp(16), dp(16), tmpPaint);
+                    tmpPaint.setStyle(Paint.Style.FILL);
+                    tmpPaint.setTextSize(Math.min(vh * 0.028f, cw * 0.13f));
+                    tmpPaint.setColor(0xFFFFFFFF);
+                    c.drawText(VID_NAME[vi], l + cw * 0.5f, top + ch - dp(12), tmpPaint);
+                }
+            }
+        } else if (bgPage == PG_COLOR) {
+            int n = PAL.length;
+            float gap = dp(14);
+            float cw = Math.min(vw * 0.155f, vh * 0.28f);
+            cw = Math.min(cw, (vw * 0.92f - (n - 1) * gap) / n);
+            float ch = cw * 1.30f;
+            float totalW = n * cw + (n - 1) * gap;
+            float x0 = (vw - totalW) * 0.5f;
+            float top = cy - ch * 0.5f;
+            for (int i = 0; i < n; i++) {
+                float l = x0 + i * (cw + gap);
+                bgRect[i].set(l, top, l + cw, top + ch);
+                boolean sel = !videoBg && !customBg && i == colorIdx;
+                tmpPaint.setStyle(Paint.Style.FILL);
+                tmpPaint.setColor(0x33FFFFFF);
+                c.drawRoundRect(bgRect[i], dp(16), dp(16), tmpPaint);
+
+                // 卡片里放一块缩小的真画面：左半边白天、右半边晚上
+                float pad = dp(9);
+                RectF inner = new RectF(l + pad, top + pad, l + cw - pad, top + ch - dp(34));
+                int[] dayPal = (i == 0) ? PAL[0] : PAL[i];
+                int[] nightPal = (i == 0) ? PAL_NIGHT : nightDim(PAL[i]);
+                float[] stops = {0f, 0.22f, 0.45f, 0.63f, 0.84f, 1f};
+
+                int sav = c.save();
+                Path clipP = new Path();
+                clipP.addRoundRect(inner, dp(11), dp(11), Path.Direction.CW);
+                c.clipPath(clipP);
+
+                tmpPaint.setAlpha(255);          // 不吃卡片底色那层半透明
+                tmpPaint.setShader(new LinearGradient(inner.left, inner.top, inner.left, inner.bottom,
+                        dayPal, stops, Shader.TileMode.CLAMP));
+                c.drawRect(inner.left, inner.top, inner.centerX(), inner.bottom, tmpPaint);
+                tmpPaint.setShader(new LinearGradient(inner.right, inner.top, inner.right, inner.bottom,
+                        nightPal, stops, Shader.TileMode.CLAMP));
+                c.drawRect(inner.centerX(), inner.top, inner.right, inner.bottom, tmpPaint);
+                tmpPaint.setShader(new RadialGradient(inner.centerX(), inner.bottom - inner.height() * 0.28f,
+                        Math.max(inner.width(), inner.height()) * 0.80f,
+                        new int[]{0x3AFFFFFF, 0x12FFFFFF, 0x00FFFFFF},
+                        new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
+                c.drawRect(inner, tmpPaint);
+                tmpPaint.setShader(null);
+                tmpPaint.setAlpha(255);
+
+                Bitmap pb = (petIdx < petBmps.length) ? petBmps[petIdx] : null;
+                if (pb != null && !pb.isRecycled()) {
+                    float ph = inner.height() * 0.80f;
+                    float pw = pb.getWidth() * ph / pb.getHeight();
+                    if (pw > inner.width() * 0.86f) {
+                        pw = inner.width() * 0.86f;
+                        ph = pb.getHeight() * pw / pb.getWidth();
+                    }
+                    float bl = inner.centerX() - pw * 0.5f;
+                    float bt = inner.bottom - ph;
+                    c.drawBitmap(pb, null, new RectF(bl, bt, bl + pw, bt + ph), petPaint);
+                }
+
+                // 中缝 + 早 / 晚 小字
+                tmpPaint.setColor(0x3DFFFFFF);
+                c.drawRect(inner.centerX() - dp(0.7f), inner.top, inner.centerX() + dp(0.7f), inner.bottom, tmpPaint);
+                tmpPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                tmpPaint.setTextSize(inner.height() * 0.125f);
+                tmpPaint.setTextAlign(Paint.Align.LEFT);
+                tmpPaint.setColor(lumOf(dayPal[3]) > 150 ? 0xCC4A4560 : 0xD9FFFFFF);
+                c.drawText("早", inner.left + dp(6), inner.top + inner.height() * 0.18f, tmpPaint);
+                tmpPaint.setTextAlign(Paint.Align.RIGHT);
+                tmpPaint.setColor(lumOf(nightPal[3]) > 150 ? 0xCC4A4560 : 0xD9FFFFFF);
+                c.drawText("晚", inner.right - dp(6), inner.top + inner.height() * 0.18f, tmpPaint);
+
+                c.restoreToCount(sav);
+                tmpPaint.setTextAlign(Paint.Align.CENTER);
+                tmpPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+
+                tmpPaint.setStyle(Paint.Style.STROKE);
+                tmpPaint.setStrokeWidth(sel ? dp(2.6f) : dp(1.2f));
+                tmpPaint.setColor(sel ? 0xFFFFFFFF : 0x59FFFFFF);
+                c.drawRoundRect(bgRect[i], dp(16), dp(16), tmpPaint);
+                tmpPaint.setStyle(Paint.Style.FILL);
+                float ts = Math.min(vh * 0.026f, cw * 0.17f);
+                tmpPaint.setTextSize(ts);
+                float tw = tmpPaint.measureText(PAL_NAME[i]);
+                float bl0 = top + ch - dp(11);
+                tmpPaint.setColor(0x59000000);
+                c.drawRoundRect(new RectF(l + cw * 0.5f - tw * 0.5f - dp(9), bl0 - ts * 0.95f,
+                        l + cw * 0.5f + tw * 0.5f + dp(9), bl0 + ts * 0.30f), dp(12), dp(12), tmpPaint);
+                tmpPaint.setColor(0xFFFFFFFF);
+                c.drawText(PAL_NAME[i], l + cw * 0.5f, bl0, tmpPaint);
+            }
+        } else if (bgPage == PG_PETS) {
+            drawPicker(c);
+        }
+        tmpPaint.setTextAlign(Paint.Align.LEFT);
+    }
+
 }
