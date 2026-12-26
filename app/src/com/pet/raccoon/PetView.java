@@ -44,11 +44,11 @@ public class PetView extends View {
     private static final int[] PET_RES = {
             R.drawable.pet9, R.drawable.pet2, R.drawable.pet3, R.drawable.pet6, R.drawable.pet7,
             R.drawable.pet8, R.drawable.pet, R.drawable.pet4, R.drawable.pet5, R.drawable.pet10,
-            R.drawable.pet11};
+            R.drawable.pet11, R.drawable.pet12};
     private static final String[] PET_NAME = {"小P", "白云猫", "小柴犬", "小熊猫", "小浣熊",
-            "大熊猫", "噜噜", "噜妹", "噜噜&噜妹", "皮卡丘", "可达鸭"};
+            "大熊猫", "噜噜", "噜妹", "噜噜&噜妹", "皮卡丘", "可达鸭", "蜡笔小新"};
     private static final String[] PET_TAG = {"XPENG", "MILK", "CHAI", "PANDA", "RACCOON", "BAMBOO",
-            "SHIZI", "DUCK", "DUO", "PIKA", "PSYDUCK"};
+            "SHIZI", "DUCK", "DUO", "PIKA", "PSYDUCK", "SHIN"};
     private static final float[][] PET_GEO = {
             {0.5000f, 0.5200f},
             {0.5000f, 0.5600f},
@@ -59,6 +59,7 @@ public class PetView extends View {
             {0.4999f, 0.5686f},
             {0.5000f, 0.5750f},
             {0.5000f, 0.5200f},
+            {0.5000f, 0.5600f},
             {0.5000f, 0.5600f},
             {0.5000f, 0.5600f}};
     private static RectF[] newRectFs(int n) {
@@ -399,24 +400,15 @@ public class PetView extends View {
                     handlePickerTap(e.getX(), e.getY());
                     return true;
                 }
-                if (!overlayMode && !narrow && btnR > 0
-                        && Math.hypot(e.getX() - btnCx, e.getY() - btnCy) <= btnR * 1.5f) {
-                    bgMenuOpen = true;
-                    bgPage = PG_TOP;
-                    pickerOpen = false;
-                    tunerOpen = false;
-                    invalidate();
-                    return true;
-                }
-                if (!overlayMode && narrow && dur < 600
+                if (!overlayMode && dur < 600
                         && Math.hypot(e.getX() - downX, e.getY() - downY) < dp(40)
-                        && inNarrowClock(e.getX(), e.getY())) {
+                        && (narrow ? inNarrowClock(e.getX(), e.getY()) : inWideClock(e.getX(), e.getY()))) {
                     long tn = SystemClock.uptimeMillis();
                     if (clockTapAt > 0L && tn - clockTapAt < 460L
                             && Math.hypot(e.getX() - clockTapX, e.getY() - clockTapY) < dp(140)) {
                         clockTapAt = 0L;
                         bgMenuOpen = true;
-                        bgPage = PG_PETS;
+                        bgPage = narrow ? PG_PETS : PG_TOP;
                         pickerOpen = false;
                         tunerOpen = false;
                         invalidate();
@@ -507,7 +499,7 @@ public class PetView extends View {
         if (!overlayMode && !narrow && (videoBg || custVideo || custPic)) {
             if (custPic) drawCover(c, custImage);
             drawClock(c);
-            drawSwitchButton(c);
+            drawLyrics(c);
             if (bgMenuOpen) drawBgMenu(c);
             return;
         }
@@ -599,12 +591,12 @@ public class PetView extends View {
         drawParts(c);
         if (!overlayMode) {
             drawClock(c);
+            drawLyrics(c);
 
             tmpPaint.setShader(vignetteGrad);
             c.drawRect(0, 0, vw, vh, tmpPaint);
 
-            // 左下角换宠按钮：只在横版大窗出现，1/3 分屏窄窗不画
-            if (!narrow) drawSwitchButton(c);
+            // 左下角换宠按钮已取消：双击左上角时间呼出自定义菜单
             if (pickerOpen && !narrow) drawPicker(c);
             if (bgMenuOpen) drawBgMenu(c);
             if (tunerOpen && !narrow) drawTuner(c);
@@ -612,6 +604,70 @@ public class PetView extends View {
     }
 
     /* ---------------- 换宠按钮 + 选择面板 ---------------- */
+
+    /* ---------------- 歌词：右上角 5 行居中 ---------------- */
+
+    private String lyricKey = "";
+
+    private void drawLyrics(Canvas c) {
+        if (narrow || overlayMode) return;
+        if (!MediaWatcher.playing()) {
+            lyricKey = "";
+            return;
+        }
+        String t = MediaWatcher.title();
+        String a = MediaWatcher.artist();
+        String k = t + "|" + a;
+        if (!k.equals(lyricKey)) {
+            lyricKey = k;
+            LyricsRepo.request(t, a);
+        }
+        java.util.List<LyricsRepo.Line> ls = LyricsRepo.get(t, a);
+        if (ls == null || ls.isEmpty()) return;   // 还没拿到歌词就什么都不显示
+
+        long pos = MediaWatcher.positionMs();
+        int idx = 0;
+        for (int i = 0; i < ls.size(); i++) {
+            if (ls.get(i).ms <= pos + 260L) idx = i;
+            else break;
+        }
+        float rightAnchor = vw * 0.925f;
+        float midY = safeTop + vh * 0.275f;
+        float gapY = vh * 0.065f;
+        float sizeMid = vh * 0.046f;
+        float sizeNear = vh * 0.038f;
+        float sizeFar = vh * 0.033f;
+        tmpPaint.setShader(null);
+        tmpPaint.setStyle(Paint.Style.FILL);
+        tmpPaint.setTextAlign(Paint.Align.CENTER);
+        tmpPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        // 以当前句右边界定位中心轴，整块位置保持不变
+        tmpPaint.setTextSize(sizeMid);
+        float w0 = tmpPaint.measureText(ls.get(idx).text);
+        float maxW0 = vw * 0.44f;
+        if (w0 > maxW0 && w0 > 0f) w0 = maxW0;
+        float cx = rightAnchor - w0 / 2f;
+        for (int d = -2; d <= 2; d++) {
+            int i = idx + d;
+            if (i < 0 || i >= ls.size()) continue;
+            float sz = d == 0 ? sizeMid : (Math.abs(d) == 1 ? sizeNear : sizeFar);
+            int col = d == 0 ? 0xFFFFFFFF : (Math.abs(d) == 1 ? 0x88FFFFFF : 0x55FFFFFF);
+            drawLyricLine(c, ls.get(i).text, cx, midY + d * gapY, sz, col);
+        }
+        tmpPaint.setTextAlign(Paint.Align.LEFT);
+    }
+
+    private void drawLyricLine(Canvas c, String s, float cx, float y, float size, int color) {
+        if (s == null || s.length() == 0) return;
+        tmpPaint.setTextSize(size);
+        float maxW = vw * 0.44f;
+        float w = tmpPaint.measureText(s);
+        if (w > maxW && w > 0f) tmpPaint.setTextSize(size * (maxW / w));
+        tmpPaint.setColor(0x8C000000);
+        c.drawText(s, cx + dp(1.6f), y + dp(2.0f), tmpPaint);
+        tmpPaint.setColor(color);
+        c.drawText(s, cx, y, tmpPaint);
+    }
 
     private void drawSwitchButton(Canvas c) {
         tmpPaint.setShader(null);
@@ -721,6 +777,11 @@ public class PetView extends View {
             }
         }
         tmpPaint.setTextAlign(Paint.Align.LEFT);
+    }
+
+    /** 全屏横版双击左上角时间（时间+日期那一块）的命中区 */
+    private boolean inWideClock(float x, float y) {
+        return x >= 0f && x <= vw * 0.46f && y >= safeTop && y <= safeTop + vh * 0.46f;
     }
 
     /** 1/3 分屏里双击时钟的命中区（表盘 + 日期那一块） */
