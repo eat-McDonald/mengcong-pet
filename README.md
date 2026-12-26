@@ -5,7 +5,12 @@
 - 4 套纯色渐变背景（薰衣草雾 / 深空蓝灰 / 石墨黑 / 暖咖灰），夜间跟随系统深色模式自动换夜间色；选色卡的左右两半分别预览白天 / 晚上
 - 内置 7 段视频背景（宝可梦 5 段 + 噜噜&噜妹 2 段），静音循环、等比放大铺满整屏不留黑边；1/3 分屏不播视频，回退到萌宠画面
 - 自定义背景：手机扫码进网页上传视频 / 图片，素材存本地，可在面板里点卡片使用、点 × 删除
-- 12 只萌宠：小P / 白云猫 / 小柴犬 / 小熊猫 / 小浣熊 / 大熊猫 / 噜噜 / 噜妹 / 噜噜&噜妹 / 皮卡丘 / 可达鸭 / 蜡笔小新；换宠面板分「默认萌宠」+「6.4 要 9.9元萌宠」两行
+- 13 只内置萌宠：小P / 白云猫 / 小柴犬 / 小熊猫 / 小浣熊 / 大熊猫 / 噜噜 / 噜妹 / 噜噜&噜妹 / 皮卡丘 / 可达鸭 / 蜡笔小新 / 银发女孩（第 13 只，半身立绘 + 121 帧真视频唱歌）；换宠面板分「默认萌宠」+「6.4 要 9.9元萌宠」两行
+- 「我的萌宠」：换宠面板第二行最后一张「＋ 加我的萌宠」→ 弹出二维码 → 手机扫码上传图片 → 存进 `filesDir/my_pets` → 自动切到这只；卡片右上角 × 可删除；最多 6 只，上传时统一转成 PNG（高度上限 1400）
+- 扫码上传两个入口分目录：加萌宠落 `my_pets` 且只收图片，加背景素材落 `custom`；两者用不同的上传页文案
+- 上传网址优先用「车机作为客户端连着的 Wi-Fi」地址（`ConnectivityManager` 活动网络 + STA 网卡），排除 ap0/softap、蜂窝 rmnet/ccmni、虚拟 tun/veth/p2p；172 段只认 172.16–172.31
+- 崩溃可查：全局异常写 `filesDir/crash.log`，绘制/换宠有 try-catch 兜底（坏了退回默认萌宠不杀进程），上传页底部「看崩溃日志」可直接在手机浏览器读
+- 退后台挂桌面悬浮窗：前台 `ACTION_WARM` 预热服务，退后台发 `ACTION_SHOW`，绕开 Android 8+ 后台启动服务限制；`addView` 失败重试两次并 toast 原因
 - 1/3 分屏窄窗：圆角方框刻度表盘时钟（时间 / 日期 / 指针 / 刻度）；不加按钮，**双击时钟**弹出只含「定制萌宠」的 3 列网格面板
 - 全屏横版：左上角大号时间（站酷庆科黄油体）+ 一行「12/25 周五」；长按左上角可调字号 / 边距 / 行距 / 日期字号；**双击左上角时间**进「自定义按键」菜单（自定义背景 / 定制萌宠），左下角圆形按钮已取消
 - 全屏横版右上角显示 5 行滚动歌词（当前句最大最亮，居中对齐、不贴右边）；需要「通知使用权」，歌词取自网易云曲库，1/3 分屏不显示
@@ -21,14 +26,20 @@ app/src/com/pet/raccoon/         Java 源码（目录名与包名不同，packag
     PetView.java                 全部绘制与动画（背景 / 表盘 / 萌宠形变 / 换宠面板 / 自定义菜单 / 调参面板 / 歌词）
     MediaWatcher.java            通知监听（读媒体通知里的歌名 / 歌手 / 进度）
     LyricsRepo.java              网易云搜索 + 歌词拉取与时间轴
-    PetOverlayService.java       桌面悬浮窗服务
-    UploadServer.java            局域网 8899 端口上传网页（multipart 收视频/图片）
+    PetOverlayService.java       桌面悬浮窗服务（WARM 预热 / SHOW 显示 / HIDE 收起）
+    UploadServer.java            局域网 8899 端口上传网页（multipart 收视频/图片；双模式：custom 背景 / my_pets 萌宠）
     QrUtil.java                  zxing 生成上传地址二维码
-app/res/drawable-nodpi/          立绘：pet 噜妹 / pet2 白云猫 / pet3 小柴犬 / pet4 小熊猫 / pet5 双人同框 / pet6 小浣熊 / pet7 噜噜 / pet8 大熊猫 / pet9 小P / pet10 皮卡丘 / pet11 可达鸭 / pet12 蜡笔小新 / eye.webp 眨眼贴片
+    CrashLog.java                全局异常与软异常写 crash.log
+    SingFrames.java              121 帧唱歌贴图的资源 id 表
+app/res/drawable-nodpi/          立绘：pet 噜妹 / pet2 白云猫 / pet3 小柴犬 / pet4 小熊猫 / pet5 双人同框 / pet6 小浣熊 / pet7 噜噜 / pet8 大熊猫 / pet9 小P / pet10 皮卡丘 / pet11 可达鸭 / pet12 蜡笔小新 / pet13 银发女孩 / eye.webp 眨眼贴片
+app/res/raw/                     sing_000…sing_120.webp：银发女孩唱歌逐帧
 app/res/font/                    站酷庆科黄油体（OFL 免费商用）
 app/res/mipmap-xxxhdpi/          黑底白爪印启动图标
 build.ps1                        命令行打包：aapt2 → javac → d8 → 7z → zipalign → apksigner
 ```
+
+> 内置视频背景（`app/assets/bg1…bg7.mp4`，约 34MB）不进仓库，自用请自行放回 `app/assets/`；
+> 缺这个目录时 `aapt2 link -A` 会失败。
 
 ## 构建
 
@@ -45,6 +56,8 @@ Set-Location .\mengcong-pet
 ## 说明
 
 - 签名密钥不入库。自己打包请生成新 keystore 并改 `build.ps1` 里的签名参数。
-- 换宠卡片与命中框必须按 `PET_RES.length` 动态分配，加角色时不要写死数量。
+- 换宠卡片与命中框必须按 `PET_RES.length` 动态分配，加角色时不要写死数量；「我的萌宠」索引从 `MY_BASE=1000` 起，凡是用 `PET_RES/PET_NAME/PET_TAG/PET_HALF/PET_GEO` 取值的都要先 `isMy(i)` 或走 `petBmpAt/petNameAt/petNeckAt` 这类取值函数，否则会数组越界闪退。
+- 换宠面板的所有命中区必须挂在 `handleBgTap()` 的 `PG_PETS` 分支里（`pickerOpen/handlePickerTap` 是历史死代码）。
+- 上传页网址只能用「车机连别人 Wi-Fi 的 STA 地址」；`ap0/softap` 是车机自己热点的地址，手机连着别的热点时到不了，蜂窝 `rmnet` 同理。
 - 左侧 dock 与底部空调条是系统桌面层，普通全屏窗口会被压在下面；要「萌宠铺满整块屏、dock 浮在上面」，需要把本应用声明为虚拟主屏（`com.xiaopeng.intent.category.VIRTUAL_HOME_*`）。
 - 表盘与时间比例按实车参考截图量出来的相对占比实现（时间数字高 ≈10.3% 屏高、宽 ≈17.7% 屏宽），不是等比放大字号。

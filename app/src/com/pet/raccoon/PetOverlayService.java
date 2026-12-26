@@ -17,6 +17,9 @@ import android.view.WindowManager;
 public class PetOverlayService extends Service {
 
     public static final String ACTION_HIDE = "com.xpeng.mengcong.HIDE_OVERLAY";
+    /** 前台时先把服务叫醒放着，退后台再显示就不用「后台启动服务」了 */
+    public static final String ACTION_WARM = "com.xpeng.mengcong.WARM_OVERLAY";
+    public static final String ACTION_SHOW = "com.xpeng.mengcong.SHOW_OVERLAY";
     private static final String PREF = "pet_overlay";
     private static final String KEY_X = "x";
     private static final String KEY_Y = "y";
@@ -24,6 +27,7 @@ public class PetOverlayService extends Service {
     private WindowManager wm;
     private PetView overlay;
     private WindowManager.LayoutParams lp;
+    private int showTries = 0;
     private int screenW = 0, screenH = 0;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable autoHide = new Runnable() {
@@ -36,11 +40,22 @@ public class PetOverlayService extends Service {
     @Override public IBinder onBind(Intent intent) { return null; }
 
     @Override
+    public void onCreate() {
+        super.onCreate();
+        CrashLog.install(getApplicationContext());
+    }
+
+    @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_HIDE.equals(intent.getAction())) {
+        String act = intent == null ? null : intent.getAction();
+        if (ACTION_HIDE.equals(act)) {
             hide();
             stopSelf();
             return START_NOT_STICKY;
+        }
+        if (ACTION_WARM.equals(act)) {
+            // 只是先活着，什么都不画；等退后台再 SHOW
+            return START_STICKY;
         }
         show();
         return START_STICKY;
@@ -99,7 +114,17 @@ public class PetOverlayService extends Service {
             handler.postDelayed(autoHide, 60 * 60 * 1000L);
         } catch (Throwable e) {
             overlay = null;
-            stopSelf();
+            // 权限刚被收回时第一次 addView 常会失败，隔一下再试一次（最多两次，避免无限重试）
+            if (showTries < 2) {
+                showTries++;
+                handler.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        if (overlay == null) show();
+                    }
+                }, 400);
+            } else {
+                stopSelf();
+            }
         }
     }
 

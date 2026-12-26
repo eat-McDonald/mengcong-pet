@@ -16,6 +16,7 @@ import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.View;
 
+import java.io.File;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Calendar;
@@ -44,11 +45,13 @@ public class PetView extends View {
     private static final int[] PET_RES = {
             R.drawable.pet9, R.drawable.pet2, R.drawable.pet3, R.drawable.pet6, R.drawable.pet7,
             R.drawable.pet8, R.drawable.pet, R.drawable.pet4, R.drawable.pet5, R.drawable.pet10,
-            R.drawable.pet11, R.drawable.pet12};
+            R.drawable.pet11, R.drawable.pet12, R.drawable.pet13};
     private static final String[] PET_NAME = {"小P", "白云猫", "小柴犬", "小熊猫", "小浣熊",
-            "大熊猫", "噜噜", "噜妹", "噜噜&噜妹", "皮卡丘", "可达鸭", "蜡笔小新"};
+            "大熊猫", "噜噜", "噜妹", "噜噜&噜妹", "皮卡丘", "可达鸭", "蜡笔小新", "银发女孩"};
     private static final String[] PET_TAG = {"XPENG", "MILK", "CHAI", "PANDA", "RACCOON", "BAMBOO",
-            "SHIZI", "DUCK", "DUO", "PIKA", "PSYDUCK", "SHIN"};
+            "SHIZI", "DUCK", "DUO", "PIKA", "PSYDUCK", "SHIN", "SILVER"};
+    private static final boolean[] PET_HALF = {false, false, false, false, false, false,
+            false, false, false, false, false, false, true};
     private static final float[][] PET_GEO = {
             {0.5000f, 0.5200f},
             {0.5000f, 0.5600f},
@@ -61,7 +64,8 @@ public class PetView extends View {
             {0.5000f, 0.5200f},
             {0.5000f, 0.5600f},
             {0.5000f, 0.5600f},
-            {0.5000f, 0.5600f}};
+            {0.5000f, 0.5600f},
+            {0.5000f, 0.3600f}};
     private static RectF[] newRectFs(int n) {
         RectF[] a = new RectF[n];
         for (int i = 0; i < n; i++) a[i] = new RectF();
@@ -85,6 +89,17 @@ public class PetView extends View {
     private final RectF tunerDone = new RectF(), tunerReset = new RectF();
     private final RectF[] cardRect = newRectFs(PET_RES.length);
 
+    /* 我的萌宠：手机扫码传上来的透明底 Q 版图，运行时从 filesDir/my_pets 动态加载，
+       排在换宠面板第二行末尾，前面再留一张「加萌宠」的卡 */
+    private static final int MY_BASE = 1000;
+    private final ArrayList<Bitmap> myBmps = new ArrayList<Bitmap>();
+    private final ArrayList<String> myNames = new ArrayList<String>();
+    private final ArrayList<RectF> myRects = new ArrayList<RectF>();
+    private final ArrayList<RectF> myDelRects = new ArrayList<RectF>();
+    private final ArrayList<File> myFiles = new ArrayList<File>();
+    private final RectF addRect = new RectF();
+    private Runnable addPetHook = null;
+
     private final float[] verts = new float[VN * 2];
     private final float[] vx0 = new float[VN];
     private final float[] vy0 = new float[VN];
@@ -100,10 +115,29 @@ public class PetView extends View {
     private int subTone = 0x808B84A6;
     private final Paint tmpPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint partPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint dbgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint clockPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint clockSubPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint halowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF dst = new RectF();
+    private final RectF singDst = new RectF();
+
+    /* 银发女孩唱歌：res/raw 里 121 张真视频逐帧（24fps，5.04 秒）
+       静止一阵子自动唱一遍，唱完回到静止 */
+    private static final int SING_N = 121;
+    private static final float SING_FPS = 24f;
+    private static final int SING_RING = 16;
+    private static final int SING_AHEAD = 8;
+    private final Bitmap[] singRing = new Bitmap[SING_RING];
+    private final Object singLock = new Object();
+    private int[] singIds = null;
+    private int singLoaded = -1;
+    private int singShown = -1;
+    private boolean singPass = false;
+    private long singPassAt = 0L;
+    private long singNextAt = 0L;
+    private Thread singThread = null;
+    private volatile boolean singLoaderOn = false;
     private final Path shape = new Path();
 
     /* 时钟 */
@@ -164,7 +198,9 @@ public class PetView extends View {
         pBase = prefs.getFloat("clk_base", pBase);
         pGap = prefs.getFloat("clk_gap", pGap);
         pDateK = prefs.getFloat("clk_datek", pDateK);
-        petIdx = Math.max(0, Math.min(PET_RES.length - 1, prefs.getInt("idx", 0)));
+        reloadMyPets();
+        petIdx = prefs.getInt("idx", 0);
+        if (!petValid(petIdx)) petIdx = 0;
         applyPet(petIdx);
         colorIdx = Math.max(0, Math.min(PAL.length - 1, prefs.getInt("bg_color", 0)));
         videoIdx = Math.max(0, Math.min(VID_NAME.length - 1, prefs.getInt("bg_video", 0)));
@@ -178,17 +214,152 @@ public class PetView extends View {
         setKeepScreenOn(true);
     }
 
+    /* ---------------- 我的萌宠：动态加载 + 统一取图/取位 ---------------- */
+
+    private boolean isMy(int i) {
+        return i >= MY_BASE;
+    }
+
+    private boolean petValid(int i) {
+        if (i < 0) return false;
+        if (isMy(i)) return (i - MY_BASE) < myBmps.size();
+        return i < PET_RES.length;
+    }
+
+    private Bitmap petBmpAt(int i) {
+        if (isMy(i)) {
+            int k = i - MY_BASE;
+            return (k >= 0 && k < myBmps.size()) ? myBmps.get(k) : null;
+        }
+        return (i >= 0 && i < petBmps.length) ? petBmps[i] : null;
+    }
+
+    private String petNameAt(int i) {
+        if (isMy(i)) {
+            int k = i - MY_BASE;
+            return (k >= 0 && k < myNames.size()) ? myNames.get(k) : "我的萌宠";
+        }
+        return (i >= 0 && i < PET_NAME.length) ? PET_NAME[i] : "";
+    }
+
+    /** 我的萌宠都是半身透明立绘，贴屏底、关网格扭动 */
+    private boolean isHalfPet(int i) {
+        if (isMy(i)) return true;
+        return i >= 0 && i < PET_HALF.length && PET_HALF[i];
+    }
+
+    private float petAxAt(int i) {
+        if (isMy(i)) return 0.5f;
+        return (i >= 0 && i < PET_GEO.length) ? PET_GEO[i][0] : 0.5f;
+    }
+
+    private float petNeckAt(int i) {
+        if (isMy(i)) return 0.30f;
+        return (i >= 0 && i < PET_GEO.length) ? PET_GEO[i][1] : 0.52f;
+    }
+
+    public void setAddPetHook(Runnable r) {
+        addPetHook = r;
+    }
+
+    /** 扫码传完图后自动切到最新的那只 */
+    public void selectLastMyPet() {
+        if (myBmps.isEmpty()) return;
+        switchPet(MY_BASE + (myBmps.size() - 1));
+        invalidate();
+    }
+
+    /** 切到第 i 只（含我的萌宠），供外部调用 */
+    public void selectPet(int i) {
+        switchPet(i);
+        invalidate();
+    }
+
+    /** 扫描 filesDir/my_pets 下的透明底图片，装进面板第二行 */
+    public void reloadMyPets() {
+        File d = new File(getContext().getFilesDir(), "my_pets");
+        if (!d.exists()) d.mkdirs();
+        File[] fs = d.listFiles();
+        ArrayList<File> list = new ArrayList<File>();
+        if (fs != null) {
+            for (int k = 0; k < fs.length; k++) {
+                String nm = fs[k].getName().toLowerCase(Locale.US);
+                if (!fs[k].isFile()) continue;
+                if (nm.endsWith(".png") || nm.endsWith(".webp")) list.add(fs[k]);
+            }
+        }
+        // 按文件名排序，保证每次进面板顺序稳定
+        java.util.Collections.sort(list, new java.util.Comparator<File>() {
+            @Override public int compare(File a, File b) { return a.getName().compareTo(b.getName()); }
+        });
+        BitmapFactory.Options o = new BitmapFactory.Options();
+        o.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        myBmps.clear();
+        myNames.clear();
+        myFiles.clear();
+        int max = Math.min(list.size(), 6);
+        for (int k = 0; k < max; k++) {
+            File f = list.get(k);
+            Bitmap b = null;
+            try { b = BitmapFactory.decodeFile(f.getAbsolutePath(), o); } catch (Throwable ignore) { }
+            if (b == null) continue;
+            // 太大就缩到 900 高，省内存
+            if (b.getHeight() > 900) {
+                int nh = 900, nw = Math.max(1, Math.round(b.getWidth() * (900f / b.getHeight())));
+                Bitmap s = Bitmap.createScaledBitmap(b, nw, nh, true);
+                if (s != b) b.recycle();
+                b = s;
+            }
+            myBmps.add(b);
+            myFiles.add(f);
+            String nm = f.getName();
+            int dot = nm.lastIndexOf('.');
+            if (dot > 0) nm = nm.substring(0, dot);
+            // 文件名形如 pet_1766..._原名，去掉前两段只留原名
+            if (nm.startsWith("pet_")) {
+                String rest = nm.substring(4);
+                int u2 = rest.indexOf('_');
+                if (u2 > 0) nm = rest.substring(u2 + 1);
+                else nm = rest;
+            }
+            if (nm.length() > 6) nm = nm.substring(0, 6);
+            if (nm.length() == 0) nm = "我的萌宠";
+            myNames.add(nm);
+        }
+        while (myRects.size() < myBmps.size()) myRects.add(new RectF());
+        while (myDelRects.size() < myBmps.size()) myDelRects.add(new RectF());
+        // 选中的那只如果已经不在了，退回第一只
+        if (isMy(petIdx) && !petValid(petIdx)) {
+            petIdx = 0;
+            applyPet(0);
+        }
+        invalidate();
+    }
+
     /** 切到第 i 只萌宠：换贴图，并按新图重算网格基准与脖子位置 */
     private void applyPet(int i) {
-        pet = petBmps[i];
+        try {
+            applyPetInner(i);
+        } catch (Throwable e) {
+            softError("applyPet(" + i + ")", e);
+            try { applyPetInner(0); } catch (Throwable ignore) { }
+        }
+    }
+
+    private void applyPetInner(int i) {
+        Bitmap nb = petBmpAt(i);
+        if (nb == null) nb = petBmps[0];
+        pet = nb;
         spriteW = pet.getWidth();
         spriteH = pet.getHeight();
-        axFrac = PET_GEO[i][0];
-        boolean duoArt = (PET_RES[i] == R.drawable.pet5);
-        warpK = duoArt ? 0f : 1f;
-        animK = duoArt ? 0.55f : 1f;
+        axFrac = petAxAt(i);
+        boolean duoArt = (!isMy(i) && PET_RES[i] == R.drawable.pet5);
+        // 半身拟真人物：关掉网格头部扭动（会把脸拉伸变形），只保留整体刚性位移
+        boolean halfArt = isHalfPet(i);
+        warpK = (duoArt || halfArt) ? 0f : 1f;
+        animK = (duoArt || halfArt) ? 0.5f : 1f;
         neckPX = 0.5f * spriteW;
-        neckPY = PET_GEO[i][1] * spriteH;
+        neckPY = petNeckAt(i) * spriteH;
         for (int j = 0; j <= MY; j++) {
             for (int w = 0; w <= MX; w++) {
                 int idx = j * (MX + 1) + w;
@@ -201,10 +372,139 @@ public class PetView extends View {
             }
         }
         if (vw > 0 && vh > 0) onSizeChanged(vw, vh, 0, 0);
+        singReset();
+    }
+
+    /* ------- 银发女孩唱歌：真视频逐帧，静止一阵子自动唱一遍（不做拉伸/贴图变形） ------- */
+
+    private boolean singPet() {
+        return petIdx < PET_RES.length && PET_RES[petIdx] == R.drawable.pet13;
+    }
+
+    /** 121 张帧放在 res/raw/sing_000.webp … sing_120.webp，直接用编译期 id */
+    private int[] singIds() {
+        if (singIds == null) singIds = SingFrames.IDS;
+        return singIds;
+    }
+
+    /** 解出一帧：每次都是新位图对象，硬件渲染器才不会把画面缓存成第一帧 */
+    private Bitmap singDecodeFresh(int i) {
+        int[] ids = singIds();
+        if (ids == null || i < 0 || i >= ids.length || ids[i] == 0) return null;
+        try {
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            return BitmapFactory.decodeResource(getResources(), ids[i], o);
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    /** 空闲多久后唱一遍：25~45 秒随机，不是每次都一样 */
+    private long singDelay() {
+        return 25000L + rnd.nextInt(20000);
+    }
+
+    /** 换宠/初始化：回到静止状态并重新排期 */
+    private void singReset() {
+        singPass = false;
+        singPassAt = 0L;
+        singLoaded = -1;
+        singShown = -1;
+        singNextAt = now + singDelay();
+        synchronized (singLock) {
+            singLoaderOn = false;
+            java.util.Arrays.fill(singRing, null);
+            singLock.notifyAll();
+        }
+    }
+
+    /** 开始唱一遍：清队列、叫醒后台解码线程 */
+    private void singStartPass() {
+        singPass = true;
+        singPassAt = now;
+        synchronized (singLock) {
+            java.util.Arrays.fill(singRing, null);
+            singLoaded = -1;
+            singShown = -1;
+            singLoaderOn = true;
+            if (singThread == null) {
+                singThread = new Thread(new Runnable() {
+                    @Override public void run() { singLoader(); }
+                }, "sing-loader");
+                singThread.setDaemon(true);
+                singThread.start();
+            }
+            singLock.notifyAll();
+        }
+    }
+
+    /** 后台解码：只比画面超前 SING_AHEAD 帧，界面线程一次解码都不做 */
+    private void singLoader() {
+        while (true) {
+            int seq;
+            synchronized (singLock) {
+                if (!singLoaderOn) { singThread = null; return; }
+                seq = singLoaded + 1;
+                if (seq >= SING_N || seq > singShown + SING_AHEAD) {
+                    try { singLock.wait(4); } catch (InterruptedException e) { singThread = null; return; }
+                    continue;
+                }
+            }
+            Bitmap b = singDecodeFresh(seq);
+            synchronized (singLock) {
+                if (!singLoaderOn) { singThread = null; return; }
+                if (b != null) singRing[seq % SING_RING] = b;
+                singLoaded = seq;
+            }
+        }
+    }
+
+    /** 当前该画的帧：按 24fps 走真实帧号，只取后台已经解好的 */
+    private Bitmap singFrame() {
+        if (!singPass) return null;
+        int target = (int) ((now - singPassAt) * SING_FPS / 1000f);
+        if (target < 0) target = 0;
+        if (target >= SING_N) target = SING_N - 1;
+        synchronized (singLock) {
+            if (target > singLoaded) target = singLoaded;
+            if (target >= 0) {
+                Bitmap b = singRing[target % SING_RING];
+                if (b != null && !b.isRecycled()) {
+                    singShown = target;
+                    return b;
+                }
+            }
+            if (singShown >= 0) {
+                Bitmap last = singRing[singShown % SING_RING];
+                if (last != null && !last.isRecycled()) return last;
+            }
+        }
+        return null;
+    }
+
+    /** 静止计时：够久了唱一遍，一遍唱完回到静止 */
+    private void updateSing() {
+        if (!singPet()) {
+            if (singPass || singLoaderOn) singReset();
+            return;
+        }
+        if (singPass) {
+            if (now - singPassAt >= SING_N * 1000L / (long) SING_FPS + 150L) {
+                singPass = false;
+                singNextAt = now + singDelay();
+                synchronized (singLock) {
+                    singLoaderOn = false;
+                    singLock.notifyAll();
+                }
+            }
+        } else if (now >= singNextAt) {
+            singStartPass();
+        }
     }
 
     private void switchPet(int i) {
-        if (i < 0 || i >= PET_RES.length) return;
+        if (!petValid(i)) return;
         forceSolidBg();
         if (i == petIdx) {
             invalidate();
@@ -280,17 +580,21 @@ public class PetView extends View {
             cx = w * 0.5f;
             groundY = h * 0.97f;
         } else if (narrow) {
-            k = Math.min(h * 0.45f / spriteH, w * 0.92f / spriteW);
+            boolean halfN = isHalfPet(petIdx);
+            k = halfN ? Math.min(h * 0.46f / spriteH, w * 0.92f / spriteW)
+                      : Math.min(h * 0.45f / spriteH, w * 0.92f / spriteW);
             bw = spriteW * k;
             bh = spriteH * k;
             cx = w * 0.5f;
-            groundY = h * 0.995f;
+            groundY = halfN ? h * 1.0f : h * 0.995f;
         } else {
-            k = Math.min(h * 0.63f / spriteH, w * 0.84f / spriteW);
+            boolean half = isHalfPet(petIdx);
+            k = half ? Math.min(h * 0.62f / spriteH, w * 0.90f / spriteW)
+                     : Math.min(h * 0.63f / spriteH, w * 0.84f / spriteW);
             bw = spriteW * k;
             bh = spriteH * k;
             cx = w * 0.5f;
-            groundY = h * 0.935f;
+            groundY = half ? h * 1.0f : h * 0.935f;
         }
 
         applyBg();
@@ -444,12 +748,24 @@ public class PetView extends View {
         tapAt = now;
         tapHeadDeg = clamp((x - cx) / Math.max(1f, vw * 0.3f), -1f, 1f) * 7.5f;
         burstHearts(clamp(x, dp(24), vw - dp(24)), y, 5 + rnd.nextInt(3));
+        if (!singPass) singNextAt = now + singDelay();
     }
 
     /* ---------------- 主循环 ---------------- */
 
     @Override
     protected void onDraw(Canvas c) {
+        try {
+            drawFrame(c);
+        } catch (Throwable e) {
+            // 画崩了不让进程死：记日志，退回默认萌宠再试
+            softError("onDraw", e);
+            try { if (petIdx != 0) { petIdx = 0; applyPet(0); } } catch (Throwable ignore) { }
+            try { postInvalidateOnAnimation(); } catch (Throwable ignore) { }
+        }
+    }
+
+    private void drawFrame(Canvas c) {
         now = SystemClock.uptimeMillis();
         refreshNight();
         float dt = firstFrame ? 0.016f : Math.min(0.05f, (now - lastDraw) / 1000f);
@@ -462,6 +778,11 @@ public class PetView extends View {
         postInvalidateOnAnimation();
     }
 
+    /** 非致命异常记到 crash.log，用户可以在上传页点「看日志」念给我 */
+    private void softError(String where, Throwable e) {
+        CrashLog.write(getContext(), "SOFT@" + where, e);
+    }
+
     private void update(float dt) {
         if (blinkStart < 0 && now >= blinkAt) {
             blinkStart = now;
@@ -470,6 +791,7 @@ public class PetView extends View {
         }
         if (blinkStart > 0 && now - blinkStart > blinkDur + 260) blinkStart = -1;
         if (now - tapAt > 1900) tapHeadDeg = 0f;
+        updateSing();
 
         for (int i = parts.size() - 1; i >= 0; i--) {
             Part p = parts.get(i);
@@ -524,7 +846,8 @@ public class PetView extends View {
             squash = 0.022f * (float) Math.cos(Math.PI * u);
         }
 
-        float breathe = 0.014f * animK * (float) Math.sin(t * TAU / 3.4f);
+        float breathe = (isHalfPet(petIdx) ? 0.007f : 0.014f) * animK
+                * (float) Math.sin(t * TAU / 3.4f);
         float sy = 1f + breathe + squash;
         float sx = 1f - 0.5f * (breathe + squash);
         float rotDeg = 1.1f * animK * (float) Math.sin(t * TAU / 7.6f);
@@ -575,20 +898,29 @@ public class PetView extends View {
             verts[idx * 2 + 1] = (y + dy) * k - bh;
         }
 
-        c.save();
-        c.translate(cx, groundY - hop);
-        c.drawBitmapMesh(pet, MX, MY, verts, 0, null, 0, petPaint);
+        // 银发女孩：直接播放真视频逐帧（整帧刚性贴屏，不做网格拉伸）
+        Bitmap singFr = singFrame();
+        if (singFr != null && !singFr.isRecycled()) {
+            float fs = bh / (float) singFr.getHeight();
+            float fwid = singFr.getWidth() * fs;
+            singDst.set(cx - fwid * 0.5f, groundY - hop - bh, cx + fwid * 0.5f, groundY - hop);
+            c.drawBitmap(singFr, null, singDst, petPaint);
+            drawParts(c);
+        } else {
+            c.save();
+            c.translate(cx, groundY - hop);
+            c.drawBitmapMesh(pet, MX, MY, verts, 0, null, 0, petPaint);
 
-        // 眨眼：闭眼贴片走同一套网格顶点，和身体完全同步，不会穿模（只有小柿子有闭眼贴图）
-        float ba = (PET_RES[petIdx] == R.drawable.pet) ? blinkAlpha() : 0f;
-        if (ba > 0.01f) {
-            petPaint.setAlpha((int) (255 * clamp(ba, 0f, 1f)));
-            c.drawBitmapMesh(eye, MX, MY, verts, 0, null, 0, petPaint);
-            petPaint.setAlpha(255);
+            // 眨眼：闭眼贴片走同一套网格顶点，和身体完全同步，不会穿模（只有小柿子有闭眼贴图）
+            float ba = (!isMy(petIdx) && PET_RES[petIdx] == R.drawable.pet) ? blinkAlpha() : 0f;
+            if (ba > 0.01f) {
+                petPaint.setAlpha((int) (255 * clamp(ba, 0f, 1f)));
+                c.drawBitmapMesh(eye, MX, MY, verts, 0, null, 0, petPaint);
+                petPaint.setAlpha(255);
+            }
+            c.restore();
+            drawParts(c);
         }
-        c.restore();
-
-        drawParts(c);
         if (!overlayMode) {
             drawClock(c);
             drawLyrics(c);
@@ -697,17 +1029,22 @@ public class PetView extends View {
 
     private void drawPicker(Canvas c) {
         tmpPaint.setShader(null);
+        // 每次重画先把删除叉的命中区清空，只有画到的「我的萌宠」才重新填
+        for (int q = 0; q < myDelRects.size(); q++) myDelRects.get(q).setEmpty();
         tmpPaint.setStyle(Paint.Style.FILL);
         tmpPaint.setColor(0x8A2A2340);
         c.drawRect(0, 0, vw, vh, tmpPaint);
 
-        // 两行分组：第一行默认萌宠，第二行后加的新萌宠
+        // 两行分组：第一行默认萌宠，第二行后加的新萌宠 + 我的萌宠 + 「加萌宠」入口
         int row1 = Math.min(6, PET_RES.length);
-        int row2 = PET_RES.length - row1;
+        int builtinRow2 = PET_RES.length - row1;
+        int myCnt = myBmps.size();
+        int row2 = builtinRow2 + myCnt + 1;
 
         float gap = dp(14);
         float cardW = Math.min(vw * 0.155f, vh * 0.28f);
-        cardW = Math.min(cardW, (vw * 0.94f - (row1 - 1) * gap) / row1);
+        int maxCnt = Math.max(row1, row2);
+        cardW = Math.min(cardW, (vw * 0.94f - (maxCnt - 1) * gap) / maxCnt);
         float cardH = cardW * 1.32f;
         float labelH = vh * 0.062f;
         float gapY = vh * 0.045f;
@@ -716,12 +1053,12 @@ public class PetView extends View {
 
         float nameSize = Math.min(vh * 0.025f, cardW * 0.20f);
         float tagSize = Math.min(vh * 0.015f, cardW * 0.12f);
+        float rad = dp(16);
 
         tmpPaint.setTextAlign(Paint.Align.CENTER);
         tmpPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
 
         for (int g = 0; g < 2; g++) {
-            int startIdx = g == 0 ? 0 : row1;
             int cnt = g == 0 ? row1 : row2;
             if (cnt <= 0) continue;
             float ty = y0 + g * (labelH + cardH + gapY);
@@ -739,41 +1076,116 @@ public class PetView extends View {
             float x0 = (vw - rowW) * 0.5f;
 
             for (int j = 0; j < cnt; j++) {
-                int i = startIdx + j;
                 float l = x0 + j * (cardW + gap);
-                cardRect[i].set(l, top, l + cardW, top + cardH);
-                boolean sel = (i == petIdx);
+                RectF rc;
+                int petId = -1;
+                boolean isAdd = false;
+                if (g == 0) {
+                    petId = j;
+                    rc = cardRect[petId];
+                } else if (j < builtinRow2) {
+                    petId = row1 + j;
+                    rc = cardRect[petId];
+                } else if (j < builtinRow2 + myCnt) {
+                    int k = j - builtinRow2;
+                    petId = MY_BASE + k;
+                    while (myRects.size() <= k) myRects.add(new RectF());
+                    rc = myRects.get(k);
+                } else {
+                    isAdd = true;
+                    rc = addRect;
+                }
+                rc.set(l, top, l + cardW, top + cardH);
+
+                boolean sel = (!isAdd && petId == petIdx);
+
+                if (isAdd) {
+                    // 「加萌宠」：虚线感的淡卡 + 大加号
+                    tmpPaint.setStyle(Paint.Style.FILL);
+                    tmpPaint.setColor(0x1FFFFFFF);
+                    c.drawRoundRect(rc, rad, rad, tmpPaint);
+                    tmpPaint.setStyle(Paint.Style.STROKE);
+                    tmpPaint.setStrokeWidth(dp(1.6f));
+                    tmpPaint.setColor(0x8AFFFFFF);
+                    c.drawRoundRect(rc, rad, rad, tmpPaint);
+                    tmpPaint.setStyle(Paint.Style.FILL);
+
+                    float pcx = rc.centerX(), pcy = rc.centerY() - cardH * 0.06f;
+                    float arm = cardW * 0.18f;
+                    tmpPaint.setColor(0xFFFFFFFF);
+                    tmpPaint.setStrokeWidth(dp(3.2f));
+                    tmpPaint.setStrokeCap(Paint.Cap.ROUND);
+                    tmpPaint.setStyle(Paint.Style.STROKE);
+                    c.drawLine(pcx - arm, pcy, pcx + arm, pcy, tmpPaint);
+                    c.drawLine(pcx, pcy - arm, pcx, pcy + arm, tmpPaint);
+                    tmpPaint.setStyle(Paint.Style.FILL);
+                    tmpPaint.setStrokeCap(Paint.Cap.BUTT);
+
+                    tmpPaint.setTextAlign(Paint.Align.CENTER);
+                    tmpPaint.setTextSize(nameSize * 0.92f);
+                    tmpPaint.setColor(0xFFFFFFFF);
+                    c.drawText("加我的萌宠", rc.centerX(), top + cardH - vh * 0.026f, tmpPaint);
+                    tmpPaint.setTextSize(tagSize);
+                    tmpPaint.setColor(0x8CFFFFFF);
+                    c.drawText("扫码传图", rc.centerX(), top + cardH - vh * 0.009f, tmpPaint);
+                    tmpPaint.setTextAlign(Paint.Align.LEFT);
+                    continue;
+                }
 
                 tmpPaint.setStyle(Paint.Style.FILL);
                 tmpPaint.setColor(sel ? 0x5CFFFFFF : 0x2BFFFFFF);
-                c.drawRoundRect(cardRect[i], dp(16), dp(16), tmpPaint);
+                c.drawRoundRect(rc, rad, rad, tmpPaint);
                 tmpPaint.setStyle(Paint.Style.STROKE);
                 tmpPaint.setStrokeWidth(sel ? dp(2.4f) : dp(1.2f));
                 tmpPaint.setColor(sel ? 0xFFFFFFFF : 0x59FFFFFF);
-                c.drawRoundRect(cardRect[i], dp(16), dp(16), tmpPaint);
+                c.drawRoundRect(rc, rad, rad, tmpPaint);
                 tmpPaint.setStyle(Paint.Style.FILL);
 
                 // 缩略图（贴图缺失时跳过，避免空指针）
-                Bitmap b = petBmps[i];
-                if (b == null || b.isRecycled()) continue;
-                float boxW = cardW * 0.84f, boxH = cardH * 0.66f;
-                float sc = Math.min(boxW / b.getWidth(), boxH / b.getHeight());
-                float dw = b.getWidth() * sc, dh = b.getHeight() * sc;
-                float dl = l + (cardW - dw) * 0.5f;
-                float dt = top + cardH * 0.06f + (boxH - dh) * 0.5f;
-                dst.set(dl, dt, dl + dw, dt + dh);
-                c.drawBitmap(b, null, dst, petPaint);
+                Bitmap b = petBmpAt(petId);
+                if (b != null && !b.isRecycled()) {
+                    float boxW = cardW * 0.84f, boxH = cardH * 0.66f;
+                    float sc = Math.min(boxW / b.getWidth(), boxH / b.getHeight());
+                    float dw = b.getWidth() * sc, dh = b.getHeight() * sc;
+                    float dl = l + (cardW - dw) * 0.5f;
+                    float dt = top + cardH * 0.06f + (boxH - dh) * 0.5f;
+                    dst.set(dl, dt, dl + dw, dt + dh);
+                    c.drawBitmap(b, null, dst, petPaint);
+                }
 
                 // 名字 + 角标
                 tmpPaint.setTextAlign(Paint.Align.CENTER);
                 tmpPaint.setTextSize(nameSize);
                 tmpPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
                 tmpPaint.setColor(0xFFFFFFFF);
-                c.drawText(PET_NAME[i], l + cardW * 0.5f, top + cardH - vh * 0.026f, tmpPaint);
+                c.drawText(petNameAt(petId), l + cardW * 0.5f, top + cardH - vh * 0.026f, tmpPaint);
                 tmpPaint.setTextSize(tagSize);
                 tmpPaint.setColor(sel ? 0xCCFFFFFF : 0x8CFFFFFF);
-                c.drawText(PET_TAG[i], l + cardW * 0.5f, top + cardH - vh * 0.009f, tmpPaint);
+                String tag = isMy(petId) ? "MINE" : PET_TAG[petId];
+                c.drawText(tag, l + cardW * 0.5f, top + cardH - vh * 0.009f, tmpPaint);
                 tmpPaint.setTextAlign(Paint.Align.LEFT);
+
+                // 我的萌宠：右上角加个删除叉
+                if (isMy(petId)) {
+                    int k = petId - MY_BASE;
+                    while (myDelRects.size() <= k) myDelRects.add(new RectF());
+                    float r = cardW * 0.105f;
+                    float dcx = rc.right - r * 1.15f;
+                    float dcy = rc.top + r * 1.15f;
+                    myDelRects.get(k).set(dcx - r, dcy - r, dcx + r, dcy + r);
+                    tmpPaint.setStyle(Paint.Style.FILL);
+                    tmpPaint.setColor(0xCC1E1A2B);
+                    c.drawCircle(dcx, dcy, r, tmpPaint);
+                    tmpPaint.setStyle(Paint.Style.STROKE);
+                    tmpPaint.setStrokeWidth(dp(1.6f));
+                    tmpPaint.setStrokeCap(Paint.Cap.ROUND);
+                    tmpPaint.setColor(0xFFFFFFFF);
+                    float a = r * 0.42f;
+                    c.drawLine(dcx - a, dcy - a, dcx + a, dcy + a, tmpPaint);
+                    c.drawLine(dcx + a, dcy - a, dcx - a, dcy + a, tmpPaint);
+                    tmpPaint.setStyle(Paint.Style.FILL);
+                    tmpPaint.setStrokeCap(Paint.Cap.BUTT);
+                }
             }
         }
         tmpPaint.setTextAlign(Paint.Align.LEFT);
@@ -796,6 +1208,8 @@ public class PetView extends View {
         // 窄窗底下是浅色渐变，压得比大窗更黑，白字才看得清
         tmpPaint.setColor(0xD912101C);
         c.drawRect(0, 0, vw, vh, tmpPaint);
+        // 窄版不画「加萌宠」，把大窗留下的命中区清掉，免得误触
+        addRect.setEmpty();
 
         tmpPaint.setTextAlign(Paint.Align.CENTER);
         tmpPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
@@ -875,6 +1289,24 @@ public class PetView extends View {
                 invalidate();
                 return;
             }
+        }
+        for (int k = 0; k < myRects.size(); k++) {
+            if (myRects.get(k).contains(x, y)) {
+                pickerOpen = false;
+                switchPet(MY_BASE + k);
+                invalidate();
+                return;
+            }
+        }
+        // 「加我的萌宠」：交给 Activity 打开扫码上传面板
+        if (addRect.contains(x, y)) {
+            pickerOpen = false;
+            invalidate();
+            if (addPetHook != null) {
+                final Runnable hook = addPetHook;
+                post(hook);
+            }
+            return;
         }
         pickerOpen = false;
         invalidate();
@@ -1577,6 +2009,22 @@ public class PetView extends View {
             return;
         }
         if (bgPage == PG_PETS) {
+            // 先判删除叉：命中就把这只从 my_pets 删掉
+            for (int k = 0; k < myDelRects.size(); k++) {
+                if (!myDelRects.get(k).isEmpty() && myDelRects.get(k).contains(x, y)) {
+                    if (k < myFiles.size()) {
+                        try { myFiles.get(k).delete(); } catch (Throwable ignore) { }
+                    }
+                    if (petIdx == MY_BASE + k) {
+                        petIdx = 0;
+                        applyPet(0);
+                        prefs.edit().putInt("idx", 0).apply();
+                    }
+                    reloadMyPets();
+                    invalidate();
+                    return;
+                }
+            }
             for (int i = 0; i < PET_RES.length; i++) {
                 if (cardRect[i].contains(x, y)) {
                     switchPet(i);
@@ -1584,6 +2032,24 @@ public class PetView extends View {
                     bgPage = PG_TOP;
                     return;
                 }
+            }
+            for (int k = 0; k < myRects.size(); k++) {
+                if (myRects.get(k).contains(x, y)) {
+                    switchPet(MY_BASE + k);
+                    bgMenuOpen = false;
+                    bgPage = PG_TOP;
+                    return;
+                }
+            }
+            if (addRect.contains(x, y)) {
+                bgMenuOpen = false;
+                bgPage = PG_TOP;
+                invalidate();
+                if (addPetHook != null) {
+                    final Runnable hook = addPetHook;
+                    post(hook);
+                }
+                return;
             }
         } else {
             if (bgPage == PG_VIDEOS && videoGroup == 2 && bgHost != null) {
@@ -1641,6 +2107,7 @@ public class PetView extends View {
             return;
         } else if (bgPage == PG_PETROOT) {
             bgPage = (i == 0) ? PG_PETS : PG_COLOR;
+            if (bgPage == PG_PETS) reloadMyPets();   // 每次进萌宠页刷一遍「我的萌宠」
         } else if (bgPage == PG_COLOR) {
             chooseColor(i);
             return;
@@ -1855,7 +2322,7 @@ public class PetView extends View {
                 tmpPaint.setShader(null);
                 tmpPaint.setAlpha(255);
 
-                Bitmap pb = (petIdx < petBmps.length) ? petBmps[petIdx] : null;
+                Bitmap pb = petBmpAt(petIdx);
                 if (pb != null && !pb.isRecycled()) {
                     float ph = inner.height() * 0.80f;
                     float pw = pb.getWidth() * ph / pb.getHeight();

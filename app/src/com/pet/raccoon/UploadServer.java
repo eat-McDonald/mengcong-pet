@@ -32,19 +32,32 @@ public class UploadServer {
     private final File dir;
     private final int port;
     private final Listener listener;
+    private final Context ctx;
+    /** true = 从「加我的萌宠」进来，落 my_pets 且只收图片 */
+    private final boolean petMode;
     private ServerSocket server;
     private volatile boolean running = false;
 
     public UploadServer(Context ctx, int port, Listener l) {
-        File d = new File(ctx.getFilesDir(), "custom");
+        this(ctx, port, l, "custom", false);
+    }
+
+    public UploadServer(Context ctx, int port, Listener l, String subDir, boolean petMode) {
+        File d = new File(ctx.getFilesDir(), subDir);
         if (!d.exists()) d.mkdirs();
         this.dir = d;
         this.port = port;
         this.listener = l;
+        this.ctx = ctx.getApplicationContext();
+        this.petMode = petMode;
     }
+
+    /** 最近一次启动失败的原因，界面拿它来提示；null 表示正常 */
+    public volatile String lastError = null;
 
     public void start() {
         if (running) return;
+        lastError = null;
         running = true;
         Thread t = new Thread(new Runnable() {
             @Override public void run() { loop(); }
@@ -60,9 +73,29 @@ public class UploadServer {
     }
 
     private void loop() {
+        // 先 bind 再监听：SO_REUSEADDR 必须在 bind 之前设，否则等于没设
+        ServerSocket ss = null;
+        for (int attempt = 0; attempt < 5 && running; attempt++) {
+            try {
+                ss = new ServerSocket();
+                ss.setReuseAddress(true);
+                ss.bind(new java.net.InetSocketAddress(port));
+                break;
+            } catch (Throwable e) {
+                lastError = "端口 " + port + " 绑定失败：" + e;
+                try { if (ss != null) ss.close(); } catch (Throwable ignore) { }
+                ss = null;
+                try { Thread.sleep(300); } catch (Throwable ignore) { }
+            }
+        }
+        if (ss == null) {
+            // 起不来就把状态复位，下次点还能再试，不会一次失败永久失效
+            running = false;
+            Log.w(TAG, "upload server 起不来: " + lastError);
+            return;
+        }
+        server = ss;
         try {
-            server = new ServerSocket(port);
-            server.setReuseAddress(true);
             while (running) {
                 Socket s = null;
                 try {
@@ -76,7 +109,9 @@ public class UploadServer {
                 }
             }
         } catch (Throwable e) {
-            Log.w(TAG, "upload server: " + e);
+            Log.w(TAG, "upload loop: " + e);
+        } finally {
+            running = false;
         }
     }
 
@@ -115,8 +150,28 @@ public class UploadServer {
         if (reqLine.startsWith("GET") || reqLine.startsWith("HEAD")) {
             if (reqLine.contains("favicon")) {
                 respond(s, 404, "text/plain; charset=utf-8", "no".getBytes("UTF-8"));
+            } else if (reqLine.contains("/crash")) {
+                // 把崩溃日志直接吐给手机浏览器，不用 adb 也能看
+                String txt;
+                try {
+                    File f = CrashLog.file(ctx);
+                    if (f.isFile() && f.length() > 0) {
+                        java.io.FileInputStream fi = new java.io.FileInputStream(f);
+                        java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                        byte[] buf = new byte[8192];
+                        int r;
+                        while ((r = fi.read(buf)) > 0) bo.write(buf, 0, r);
+                        fi.close();
+                        txt = new String(bo.toByteArray(), "UTF-8");
+                    } else {
+                        txt = "还没有崩溃日志，说明这次没崩。";
+                    }
+                } catch (Throwable e) {
+                    txt = "读日志失败：" + e;
+                }
+                respond(s, 200, "text/plain; charset=utf-8", txt.getBytes("UTF-8"));
             } else {
-                respond(s, 200, "text/html; charset=utf-8", PAGE.getBytes("UTF-8"));
+                respond(s, 200, "text/html; charset=utf-8", (petMode ? PAGE_PET : PAGE).getBytes("UTF-8"));
             }
             return;
         }
@@ -140,7 +195,17 @@ public class UploadServer {
         if (boundary != null) {
             try { saved = parseAndSave(body, boundary); } catch (Throwable e) { Log.w(TAG, "parse: " + e); }
         }
-        String pageHtml = saved != null ? result("已保存：" + saved, true) : result("这个文件类型不支持，换 mp4 或 jpg/png", false);
+        String pageHtml;
+        if (saved == null) {
+            pageHtml = result(petMode ? "这个文件类型不支持，换 png / jpg / webp" : "这个文件类型不支持，换 mp4 或 jpg/png", false);
+        } else {
+            String low = saved.toLowerCase(Locale.US);
+            boolean alpha = low.endsWith(".png") || low.endsWith(".webp");
+            pageHtml = result(petMode
+                    ? "已收到：" + saved + "<br>回车上看看，「换宠」面板第二行最后一只就是它。"
+                      + (alpha ? "" : "<br>照片没有透明底，会带一块方底；想要干净的 Q 版萌宠，把照片发给豆包出透明底 PNG 再传。")
+                    : "已保存：" + saved + "<br>回车上「自定义背景」里就能选到它了。", true);
+        }
         respond(s, 200, "text/html; charset=utf-8", pageHtml.getBytes("UTF-8"));
     }
 
@@ -257,26 +322,93 @@ public class UploadServer {
         return -1;
     }
 
-    /** 车机的局域网 IP，找不到返回 null */
+    /** 车机的局域网 IP，找不到返回 null；优先「车机连着别人 Wi-Fi」的那个 */
     public static String localIp() {
+        java.util.List<String> l = localIps(null);
+        return l.isEmpty() ? null : l.get(0);
+    }
+
+    /** 合法的局域网地址（172 只认 172.16–172.31，172.168.x 这种是错的） */
+    public static boolean isLanIp(String ip) {
+        if (ip == null) return false;
+        if (ip.startsWith("192.168.") || ip.startsWith("10.")) return true;
+        if (ip.startsWith("172.")) {
+            String[] p = ip.split("\\.");
+            if (p.length == 4) {
+                try {
+                    int s = Integer.parseInt(p[1]);
+                    return s >= 16 && s <= 31;
+                } catch (Throwable ignore) { }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 按「别人能不能连到」排序返回地址：
+     * 1) 车机作为客户端连着的 Wi-Fi / 有线（手机在同一网里，必通）
+     * 2) 其它真实网卡
+     * 3) 车机自己热点（只有手机连车机热点时才通）
+     */
+    public static java.util.List<String> localIps() {
+        return localIps(null);
+    }
+
+    public static java.util.List<String> localIps(Context ctx) {
+        java.util.List<String> sta = new java.util.ArrayList<String>();
+        java.util.List<String> ap = new java.util.ArrayList<String>();
+
+        // 1) 当前「活动网络」的地址最可靠：车机连热点时它就是 wlan 的地址
+        if (ctx != null) {
+            try {
+                android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                        ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+                android.net.Network n = cm.getActiveNetwork();
+                android.net.NetworkCapabilities nc = cm.getNetworkCapabilities(n);
+                if (nc != null && (nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                        || nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET))) {
+                    android.net.LinkProperties lp = cm.getLinkProperties(n);
+                    if (lp != null) {
+                        for (android.net.LinkAddress la : lp.getLinkAddresses()) {
+                            InetAddress a = la.getAddress();
+                            if (a instanceof Inet4Address && !a.isLoopbackAddress()) {
+                                String ip = a.getHostAddress();
+                                if (isLanIp(ip) && !sta.contains(ip)) sta.add(ip);
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignore) { }
+        }
+
         try {
             Enumeration<NetworkInterface> ifs = NetworkInterface.getNetworkInterfaces();
             while (ifs != null && ifs.hasMoreElements()) {
                 NetworkInterface ni = ifs.nextElement();
                 if (!ni.isUp() || ni.isLoopback()) continue;
                 String nm = ni.getName() == null ? "" : ni.getName().toLowerCase(Locale.US);
-                if (nm.startsWith("rmnet") || nm.startsWith("dummy") || nm.startsWith("tun")) continue;
+                // 蜂窝、虚拟、点对点一律不要
+                if (nm.startsWith("rmnet") || nm.startsWith("dummy") || nm.startsWith("tun")
+                        || nm.startsWith("ccmni") || nm.startsWith("p2p") || nm.startsWith("veth")
+                        || nm.startsWith("docker") || nm.startsWith("sit") || nm.startsWith("ip6tnl")) continue;
+                // 车机自己开的热点：只有手机连它才通，排到最后
+                boolean isAp = nm.startsWith("ap") || nm.startsWith("softap")
+                        || nm.startsWith("swlan") || nm.contains("softap");
                 Enumeration<InetAddress> as = ni.getInetAddresses();
                 while (as.hasMoreElements()) {
                     InetAddress ad = as.nextElement();
                     if (ad instanceof Inet4Address && !ad.isLoopbackAddress() && !ad.isLinkLocalAddress()) {
                         String ip = ad.getHostAddress();
-                        if (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")) return ip;
+                        if (!isLanIp(ip)) continue;
+                        java.util.List<String> box = isAp ? ap : sta;
+                        if (!sta.contains(ip) && !ap.contains(ip)) box.add(ip);
                     }
                 }
             }
         } catch (Throwable ignore) { }
-        return null;
+
+        sta.addAll(ap);
+        return sta;
     }
 
     public static String result(String msg, boolean ok) {
@@ -302,11 +434,33 @@ public class UploadServer {
             + "button{margin-top:14px;width:100%;padding:15px;border:0;border-radius:12px;"
             + "background:#7a6bd6;color:#fff;font-size:17px}"
             + "p{font-size:13px;color:#6f6885;line-height:1.7;margin:12px 0 0}</style></head><body>"
-            + "<h1>给车机换背景</h1>"
+            + "<h1>给车机加素材</h1>"
             + "<div class=\"c\"><form method=\"post\" action=\"/upload\" enctype=\"multipart/form-data\">"
             + "<input type=\"file\" name=\"f\" accept=\"video/*,image/*\" required>"
             + "<button type=\"submit\">上传</button></form>"
-            + "<p>视频用 mp4（H.264 最稳），图片 jpg / png。一次传一个，传完可以接着传。</p></div>"
-            + "<p>传好后在车机上点「关闭」，回到「自定义背景 → 自定义」就能看到。</p>"
+            + "<p>背景：视频用 mp4（H.264 最稳），图片 jpg / png。<br>"
+            + "加萌宠：传<strong>透明底的 PNG</strong>，传完回去换宠面板最后就多一只。<br>"
+            + "照片（jpg 等不透明图）只当素材存着，不会变成萌宠。</p></div>"
+            + "<p>传好后在车机上点「关闭」，回到「自定义背景 → 自定义」或换宠面板就能看到。</p>"
+            + "</body></html>";
+
+    /** 「加我的萌宠」专用的上传页：只收图片，直接落 my_pets */
+    public static final String PAGE_PET = "<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\">"
+            + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            + "<title>加我的萌宠</title><style>"
+            + "body{font-family:-apple-system,'PingFang SC',sans-serif;background:#f4f2fa;margin:0;padding:18px;color:#2b2440}"
+            + "h1{font-size:20px;margin:4px 0 14px}"
+            + ".c{background:#fff;border-radius:16px;padding:16px;box-shadow:0 2px 10px rgba(60,40,90,.08);margin-bottom:14px}"
+            + "input[type=file]{width:100%;font-size:15px;padding:6px 0}"
+            + "button{margin-top:14px;width:100%;padding:15px;border:0;border-radius:12px;"
+            + "background:#7a6bd6;color:#fff;font-size:17px}"
+            + "p{font-size:13px;color:#6f6885;line-height:1.7;margin:12px 0 0}</style></head><body>"
+            + "<h1>加我的萌宠</h1>"
+            + "<div class=\"c\"><form method=\"post\" action=\"/upload\" enctype=\"multipart/form-data\">"
+            + "<input type=\"file\" name=\"f\" accept=\"image/*\" required>"
+            + "<button type=\"submit\">上传变成萌宠</button></form>"
+            + "<p>最好传<strong>透明底的 PNG</strong>（豆包生成的 Q 版图就是），传完车机「换宠」面板第二行最后一只就是它。<br>"
+            + "传普通照片也能加进去，但会带一块方形底，不算好看。</p></div>"
+            + "<p style=\"text-align:center\"><a href=\"/crash\" style=\"color:#7a6bd6\">看崩溃日志</a></p>"
             + "</body></html>";
 }

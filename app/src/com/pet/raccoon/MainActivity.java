@@ -64,6 +64,8 @@ public class MainActivity extends Activity implements PetView.BgHost {
     /* ---- 手机扫码上传 + 自定义素材 ---- */
     private static final int UP_PORT = 8899;
     private UploadServer uploadServer;
+    /** 现在这个上传服务是「加萌宠」模式还是「加背景」模式 */
+    private boolean uploadServerIsPet = false;
     private View uploadPanel;
     private String[] custFiles = new String[0];
     private String[] custNames = new String[0];
@@ -72,6 +74,7 @@ public class MainActivity extends Activity implements PetView.BgHost {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        CrashLog.install(getApplicationContext());
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         root = new FrameLayout(this);
         root.setBackgroundColor(0xFF000000);
@@ -82,6 +85,9 @@ public class MainActivity extends Activity implements PetView.BgHost {
 
         pet = new PetView(this);
         pet.setBgHost(this);
+        pet.setAddPetHook(new Runnable() {
+            @Override public void run() { showUploadPanel(true); }
+        });
         pet.setOnLongPress(new Runnable() {
             @Override public void run() {
                 toast(Settings.canDrawOverlays(MainActivity.this)
@@ -220,6 +226,16 @@ public class MainActivity extends Activity implements PetView.BgHost {
         }
     }
 
+    /** 前台时先把服务叫醒放着：Android 8 以后在 onStop 里「新起服务」会被拦掉 */
+    private void warmOverlay() {
+        try {
+            Intent i = new Intent(this, PetOverlayService.class);
+            i.setAction(PetOverlayService.ACTION_WARM);
+            startService(i);
+        } catch (Throwable ignore) {
+        }
+    }
+
     /** 切到后台：把萌宠挂到桌面上 */
     private void showOverlay() {
         if (!Settings.canDrawOverlays(this)) {
@@ -230,8 +246,12 @@ public class MainActivity extends Activity implements PetView.BgHost {
             return;
         }
         try {
-            startService(new Intent(this, PetOverlayService.class));
-        } catch (Throwable ignore) {
+            Intent i = new Intent(this, PetOverlayService.class);
+            i.setAction(PetOverlayService.ACTION_SHOW);
+            startService(i);
+        } catch (Throwable e) {
+            // 后台起服务被拦时，至少把原因说出来，别再静默
+            toast("悬浮萌宠没挂上：" + e.getClass().getSimpleName());
         }
     }
 
@@ -245,6 +265,7 @@ public class MainActivity extends Activity implements PetView.BgHost {
     protected void onResume() {
         super.onResume();
         applyImmersiveMode();
+        warmOverlay();
         if (pet != null && pet.isVideoBg()) startVideo(pet.videoIndex());
         else if (pet != null && pet.isCustomBg()) playCustom(pet.customIndex());
     }
@@ -306,7 +327,7 @@ public class MainActivity extends Activity implements PetView.BgHost {
 
     @Override
     public void openUpload() {
-        showUploadPanel();
+        showUploadPanel(false);
     }
 
     @Override
@@ -417,6 +438,104 @@ public class MainActivity extends Activity implements PetView.BgHost {
     }
 
     /* ---------------- 自定义素材（手机扫码传上来的） ---------------- */
+
+    /**
+     * 扫码传上来的图如果是「透明底的 Q 版图」，就收进 my_pets 变成一只新萌宠；
+     * 普通照片（没有透明像素）只留在 custom 里，不占面板。
+     */
+    /** @return 1=已加进面板 2=加进去了但没有透明底（方底） 3=面板已满 0=失败 */
+    private int acceptPetFile(String fileName) {
+        try {
+            File dir = new File(getFilesDir(), "my_pets");
+            if (!dir.exists()) dir.mkdirs();
+            File src = new File(dir, fileName);
+            if (!src.isFile()) return 0;
+            File[] old = dir.listFiles();
+            int cnt = 0;
+            if (old != null) {
+                for (int k = 0; k < old.length; k++) if (old[k].isFile()) cnt++;
+            }
+            if (cnt > 6) { src.delete(); return 3; }
+            final boolean alpha = hasAlpha(src);
+            BitmapFactory.Options ob = new BitmapFactory.Options();
+            ob.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(src.getAbsolutePath(), ob);
+            int sample = 1;
+            while (ob.outHeight / (sample * 2) >= 1200) sample *= 2;
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            o.inSampleSize = sample;
+            Bitmap b = BitmapFactory.decodeFile(src.getAbsolutePath(), o);
+            if (b == null) { src.delete(); return 0; }
+            if (b.getHeight() > 1400) {
+                int nh = 1400, nw = Math.max(1, Math.round(b.getWidth() * (1400f / b.getHeight())));
+                Bitmap s2 = Bitmap.createScaledBitmap(b, nw, nh, true);
+                if (s2 != b) b.recycle();
+                b = s2;
+            }
+            String base = fileName;
+            int dot = base.lastIndexOf('.');
+            if (dot > 0) base = base.substring(0, dot);
+            int us = base.indexOf('_');
+            if (us > 0) base = base.substring(us + 1);
+            File dst = new File(dir, "pet_" + System.currentTimeMillis() + "_" + base + ".png");
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(dst);
+            try {
+                b.compress(Bitmap.CompressFormat.PNG, 100, fo);
+                fo.flush();
+            } finally {
+                try { fo.close(); } catch (Throwable ignore) { }
+            }
+            b.recycle();
+            if (!dst.getAbsolutePath().equals(src.getAbsolutePath())) {
+                try { src.delete(); } catch (Throwable ignore) { }
+            }
+            return alpha ? 1 : 2;
+        } catch (Throwable e) {
+            return 0;
+        }
+    }
+
+    private boolean hasAlpha(File f) {
+        try {
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(f.getAbsolutePath(), o);
+            int sc = 1;
+            while (o.outWidth / (sc * 2) >= 240) sc *= 2;
+            BitmapFactory.Options o2 = new BitmapFactory.Options();
+            o2.inSampleSize = sc;
+            o2.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            Bitmap b = BitmapFactory.decodeFile(f.getAbsolutePath(), o2);
+            if (b == null) return false;
+            int w = b.getWidth(), h = b.getHeight();
+            boolean found = false;
+            outer:
+            for (int y = 0; y < h; y += 3) {
+                for (int x = 0; x < w; x += 3) {
+                    if ((b.getPixel(x, y) >>> 24) < 250) { found = true; break outer; }
+                }
+            }
+            b.recycle();
+            return found;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    private void copyFile(File src, File dst) throws Exception {
+        java.io.FileInputStream in = new java.io.FileInputStream(src);
+        java.io.FileOutputStream out = new java.io.FileOutputStream(dst);
+        try {
+            byte[] buf = new byte[64 * 1024];
+            int r;
+            while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
+            out.flush();
+        } finally {
+            try { in.close(); } catch (Throwable ignore) { }
+            try { out.close(); } catch (Throwable ignore) { }
+        }
+    }
 
     private void loadCustom() {
         File dir = new File(getFilesDir(), "custom");
@@ -585,24 +704,53 @@ public class MainActivity extends Activity implements PetView.BgHost {
 
     /* ---------------- 扫码上传面板 ---------------- */
 
-    private void showUploadPanel() {
+    private void showUploadPanel(final boolean forPet) {
         if (uploadPanel != null) return;
-        String ip = UploadServer.localIp();
-        if (ip == null) {
-            toast("没找到网络，先让车机连上 Wi-Fi 或手机热点");
+        // 先确认车机是不是连在同一个局域网：蜂窝网/虚拟网卡的地址手机根本到不了
+        java.util.List<String> ips = UploadServer.localIps(this);
+        if (ips.isEmpty()) {
+            toast("车机现在没有局域网地址，先连上 Wi-Fi 或手机热点再试");
             return;
         }
+        final String ip = ips.get(0);
         final String url = "http://" + ip + ":" + UP_PORT + "/";
+        // 两个入口落不同目录：加萌宠→my_pets，加背景→custom（端口只有一个，换模式要重建服务）
+        if (uploadServer != null && uploadServerIsPet != forPet) {
+            uploadServer.stop();
+            uploadServer = null;
+        }
         if (uploadServer == null) {
+            uploadServerIsPet = forPet;
             uploadServer = new UploadServer(this, UP_PORT, new UploadServer.Listener() {
-                @Override public void onUploaded(String fileName) {
+                @Override public void onUploaded(final String fileName) {
                     runOnUiThread(new Runnable() {
-                        @Override public void run() { loadCustom(); }
+                        @Override public void run() {
+                            if (forPet) {
+                                final int r = acceptPetFile(fileName);
+                                if (pet != null && (r == 1 || r == 2)) {
+                                    pet.reloadMyPets();
+                                    pet.selectLastMyPet();
+                                    closeUploadPanel();
+                                    toast(r == 1
+                                            ? "加好了：进「换宠」面板第二行最后一只就是它"
+                                            : "加进去了，但照片没有透明底，会带一块方底；想让它是 Q 版萌宠，把照片发我出透明底图");
+                                } else if (r == 3) {
+                                    toast("换宠面板已经有 6 只了，先删一只（文件管理 my_pets 目录）再传");
+                                } else {
+                                    toast("这张图没读出来，换成 png 或 jpg 再试");
+                                }
+                            } else {
+                                loadCustom();
+                                closeUploadPanel();
+                                toast("已加到「自定义背景 → 自定义」里");
+                            }
+                        }
                     });
                 }
-            });
+            }, forPet ? "my_pets" : "custom", forPet);
         }
         uploadServer.start();
+        final UploadServer us = uploadServer;
 
         FrameLayout scrim = new FrameLayout(this);
         scrim.setBackgroundColor(0xF2100E16);
@@ -623,14 +771,14 @@ public class MainActivity extends Activity implements PetView.BgHost {
         card.setClickable(true);
 
         TextView t1 = new TextView(this);
-        t1.setText("手机扫码上传");
+        t1.setText(forPet ? "扫码加我的萌宠" : "扫码加背景素材");
         t1.setTextSize(23);
         t1.setTextColor(0xFF2B2440);
         t1.setGravity(Gravity.CENTER);
         card.addView(t1);
 
         TextView t2 = new TextView(this);
-        t2.setText("手机连同一个 Wi-Fi，扫下面的码");
+        t2.setText(forPet ? "连同一 Wi-Fi 扫码，传透明底 PNG 最好" : "手机连同一个 Wi-Fi，扫下面的码");
         t2.setTextSize(14);
         t2.setTextColor(0xFF6F6885);
         t2.setGravity(Gravity.CENTER);
@@ -662,7 +810,9 @@ public class MainActivity extends Activity implements PetView.BgHost {
         card.addView(t3, lp4);
 
         TextView t4 = new TextView(this);
-        t4.setText("视频建议 mp4（H.264），图片 jpg / png；传完点下面关闭，就能在「自定义」里看到");
+        t4.setText(forPet
+                ? "打不开就把上面这行网址手输到手机浏览器；传完车机「换宠」面板就多一只"
+                : "视频建议 mp4（H.264），图片 jpg / png；传完点下面关闭，就能在「自定义」里看到");
         t4.setTextSize(12);
         t4.setTextColor(0xFF7B7490);
         t4.setGravity(Gravity.CENTER);
@@ -697,6 +847,15 @@ public class MainActivity extends Activity implements PetView.BgHost {
         root.addView(scrim, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         uploadPanel = scrim;
+
+        // 端口真没起来的话，界面上直接说出来，不要让人对着二维码猜
+        scrim.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (us.lastError != null) {
+                    toast("上传服务没启动起来：" + us.lastError);
+                }
+            }
+        }, 800);
     }
 
     private void closeUploadPanel() {

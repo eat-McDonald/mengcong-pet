@@ -52,7 +52,7 @@ if (-not (Test-Path $KS)) {
         -validity 10000 -storetype PKCS12 -storepass pet123456 -keypass pet123456 `
         -dname "CN=Pet Raccoon, OU=Car, O=Pet, L=Zhongshan, ST=Guangdong, C=CN" | Out-Null
 }
-$OUT = Join-Path $ROOT 'pet-v2.99.8.apk'
+$OUT = Join-Path $ROOT 'pet-v2.99.27.apk'
 & "$BT\apksigner.bat" sign --ks $KS --ks-pass pass:pet123456 --key-pass pass:pet123456 `
     --out $OUT "$BUILD\app-aligned.apk"
 if ($LASTEXITCODE -ne 0) { throw 'apksigner failed' }
