@@ -38,8 +38,8 @@ app/res/mipmap-xxxhdpi/          黑底白爪印启动图标
 build.ps1                        命令行打包：aapt2 → javac → d8 → 7z → zipalign → apksigner
 ```
 
-> 内置视频背景（`app/assets/bg1…bg7.mp4`，约 34MB）不进仓库，自用请自行放回 `app/assets/`；
-> 缺这个目录时 `aapt2 link -A` 会失败。
+> 内置视频背景 `app/assets/bg1…bg7.mp4`（共约 32MB）已入库，clone 下来即可打包。
+> 这些视频是第三方素材（宝可梦 / 影视片段），仓库公开，请注意版权风险，别对外分发 APK。
 
 ## 构建
 
