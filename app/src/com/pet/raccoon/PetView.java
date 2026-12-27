@@ -1728,6 +1728,16 @@ public class PetView extends View {
     private static final int PG_PETROOT = 3;  // 萌宠 / 背景
     private static final int PG_PETS = 4;     // 萌宠网格
     private static final int PG_COLOR = 5;    // 纯色
+    private static final int PG_ABOUT = 6;    // 关于
+
+    /** 顶层菜单三张卡的封面配色：桌面壁纸用抽帧图，萌宠定制用奶油橙 */
+    private static final int[] CREAM_TOP = {0xFFFFF4E2, 0xFFFFE7C4, 0xFFFFD8A6};
+    /** 「背景」卡的色板：{白天, 夜间}，跟 PAL 四套对应 */
+    private static final int[][] PAL_BAR = {
+            {0xFFD6CBEE, 0xFF6E5E9C},
+            {0xFFAEBACA, 0xFF3A4658},
+            {0xFF74747A, 0xFF1E1E24},
+            {0xFFCBB8A8, 0xFF58463E}};
 
     private int colorIdx = 0;
     private int videoIdx = 0;
@@ -1981,7 +1991,7 @@ public class PetView extends View {
     }
 
     private int pageParent(int p) {
-        if (p == PG_WALL || p == PG_PETROOT) return PG_TOP;
+        if (p == PG_WALL || p == PG_PETROOT || p == PG_ABOUT) return PG_TOP;
         if (p == PG_VIDEOS) return PG_WALL;
         if (p == PG_PETS || p == PG_COLOR) return PG_PETROOT;
         return -1;
@@ -1999,6 +2009,11 @@ public class PetView extends View {
                 }
             }
             bgMenuOpen = false;
+            bgPage = PG_TOP;
+            invalidate();
+            return;
+        }
+        if (bgPage == PG_ABOUT) {   // 关于页：点哪都关
             bgPage = PG_TOP;
             invalidate();
             return;
@@ -2079,7 +2094,7 @@ public class PetView extends View {
 
     private int pageCount() {
         switch (bgPage) {
-            case PG_TOP:
+            case PG_TOP: return 3;
             case PG_PETROOT: return 2;
             case PG_WALL: return GRP_NAME.length;
             case PG_VIDEOS: return videoGroup == 2 ? (custName.length + 1) : VID_GROUP[videoGroup].length;
@@ -2090,7 +2105,7 @@ public class PetView extends View {
 
     private void onPageTap(int i) {
         if (bgPage == PG_TOP) {
-            bgPage = (i == 0) ? PG_WALL : PG_PETROOT;
+            bgPage = (i == 0) ? PG_WALL : (i == 1 ? PG_PETROOT : PG_ABOUT);
         } else if (bgPage == PG_WALL) {
             videoGroup = i;
             bgPage = PG_VIDEOS;
@@ -2118,11 +2133,12 @@ public class PetView extends View {
     private String pageTitle() {
         switch (bgPage) {
             case PG_TOP: return "自定义按键";
-            case PG_WALL: return "自定义背景";
+            case PG_WALL: return "桌面壁纸";
             case PG_VIDEOS: return GRP_NAME[videoGroup];
-            case PG_PETROOT: return "定制萌宠";
+            case PG_PETROOT: return "萌宠定制";
             case PG_PETS: return "萌宠";
             case PG_COLOR: return "背景";
+            case PG_ABOUT: return "关于";
         }
         return "";
     }
@@ -2138,6 +2154,7 @@ public class PetView extends View {
             case PG_PETROOT: return "换萌宠，或换纯色背景";
             case PG_PETS: return "点一只换上，点空白返回";
             case PG_COLOR: return "左半边白天、右半边晚上，选一个用";
+            case PG_ABOUT: return "";
         }
         return "";
     }
@@ -2179,6 +2196,360 @@ public class PetView extends View {
         }
     }
 
+    /* ---------------- v3.0.1 新菜单视觉 ---------------- */
+
+    /** 菜单封面图缓存（decoded lazily，退出才回收） */
+    private final android.util.SparseArray<Bitmap> resCache = new android.util.SparseArray<>();
+
+    private Bitmap resBmp(int id) {
+        Bitmap b = resCache.get(id);
+        if (b == null || b.isRecycled()) {
+            try {
+                BitmapFactory.Options o = new BitmapFactory.Options();
+                o.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                b = BitmapFactory.decodeResource(getResources(), id, o);
+            } catch (Throwable ignore) {
+                b = null;
+            }
+            resCache.put(id, b);
+        }
+        return b;
+    }
+
+    /** 铺满 + 居中裁切，画进圆角矩形 */
+    private void coverInto(Canvas c, Bitmap b, RectF dst, float rad) {
+        if (b == null || b.isRecycled()) return;
+        Path clip = new Path();
+        clip.addRoundRect(dst, rad, rad, Path.Direction.CW);
+        int sav = c.save();
+        c.clipPath(clip);
+        float s = Math.max(dst.width() / b.getWidth(), dst.height() / b.getHeight());
+        float w = b.getWidth() * s, h = b.getHeight() * s;
+        c.drawBitmap(b, null, new RectF(dst.centerX() - w * 0.5f, dst.centerY() - h * 0.5f,
+                dst.centerX() + w * 0.5f, dst.centerY() + h * 0.5f), petPaint);
+        c.restoreToCount(sav);
+    }
+
+    /** 顶部黄色防骗通栏 */
+    private void drawFakeWarn(Canvas c) {
+        float h = vh * 0.080f;
+        tmpPaint.setStyle(Paint.Style.FILL);
+        tmpPaint.setColor(0xFFFFC73D);
+        c.drawRect(0, 0, vw, h, tmpPaint);
+        tmpPaint.setStyle(Paint.Style.STROKE);
+        tmpPaint.setStrokeWidth(4f);
+        tmpPaint.setColor(0xFFE8A816);
+        c.drawRect(2f, 2f, vw - 2f, h - 2f, tmpPaint);
+        tmpPaint.setStyle(Paint.Style.FILL);
+        tmpPaint.setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD));
+        tmpPaint.setTextAlign(Paint.Align.CENTER);
+        tmpPaint.setTextSize(vh * 0.030f);
+        tmpPaint.setColor(0xFF4A3200);
+        Paint.FontMetrics fm = tmpPaint.getFontMetrics();
+        c.drawText("开源免费，分文不取 · 若有人向你收钱，定是冒名行骗，切勿上当",
+                vw * 0.5f, h * 0.5f - (fm.ascent + fm.descent) * 0.5f, tmpPaint);
+        tmpPaint.setTextAlign(Paint.Align.LEFT);
+    }
+
+    /** 顶层菜单：两卡并排 + 关于扁条 */
+    private void drawTopMenu(Canvas c) {
+        float cw = vw * 0.2583f;
+        float ch = cw * 0.4839f;
+        float gap = vw * 0.0108f;
+        float total = cw * 2 + gap;
+        float x0 = (vw - total) * 0.5f;
+        float top = vh * 0.348f;
+
+        for (int i = 0; i < 2; i++) {
+            float l = x0 + i * (cw + gap);
+            RectF r = new RectF(l, top, l + cw, top + ch);
+            bgRect[i].set(r);
+
+            if (i == 0) {
+                // 桌面壁纸：真新镇抽帧封面
+                Bitmap b = resBmp(R.drawable.cover_wall);
+                tmpPaint.setColor(0x33FFFFFF);
+                c.drawRoundRect(r, dp(18), dp(18), tmpPaint);
+                if (b != null) coverInto(c, b, r, dp(18));
+                int sav = c.save();
+                Path clip = new Path();
+                clip.addRoundRect(r, dp(18), dp(18), Path.Direction.CW);
+                c.clipPath(clip);
+                tmpPaint.setShader(new LinearGradient(0, top + ch * 0.38f, 0, top + ch,
+                        new int[]{0x00000000, 0x59000000, 0xA6000000},
+                        new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP));
+                c.drawRect(r, tmpPaint);
+                tmpPaint.setShader(null);
+                c.restoreToCount(sav);
+
+                tmpPaint.setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD));
+                tmpPaint.setTextAlign(Paint.Align.CENTER);
+                tmpPaint.setTextSize(vh * 0.032f);
+                tmpPaint.setColor(0xFFFFFFFF);
+                tmpPaint.setShadowLayer(dp(5), 0, dp(2), 0x99000000);
+                c.drawText("桌面壁纸", r.centerX(), r.top + ch * 0.64f, tmpPaint);
+                tmpPaint.clearShadowLayer();
+            } else {
+                // 萌宠定制：奶油橙渐变 + 圆点 + 噜噜探头
+                tmpPaint.setShader(new LinearGradient(0, r.top, 0, r.bottom,
+                        CREAM_TOP, null, Shader.TileMode.CLAMP));
+                c.drawRoundRect(r, dp(18), dp(18), tmpPaint);
+                tmpPaint.setShader(null);
+                tmpPaint.setColor(0x4DFFFFFF);
+                float[][] dots = {{0.10f, 0.16f, 0.030f}, {0.22f, 0.74f, 0.020f}, {0.36f, 0.30f, 0.016f},
+                        {0.52f, 0.14f, 0.022f}, {0.62f, 0.62f, 0.018f}, {0.74f, 0.88f, 0.024f}};
+                for (float[] dd : dots) c.drawCircle(r.left + cw * dd[0], r.top + ch * dd[1], cw * dd[2], tmpPaint);
+
+                int sav = c.save();
+                Path clip = new Path();
+                clip.addRoundRect(r, dp(18), dp(18), Path.Direction.CW);
+                c.clipPath(clip);
+                Bitmap lu = resBmp(R.drawable.lulu_probe);
+                if (lu != null && !lu.isRecycled()) {
+                    float lh = ch * 0.63f;
+                    float lw = lu.getWidth() * lh / lu.getHeight();
+                    float lb = r.bottom - dp(2);
+                    float ll = r.right - lw - cw * 0.035f;
+                    tmpPaint.setShader(new RadialGradient(ll + lw * 0.5f, lb - lh * 0.04f, lw * 0.66f,
+                            new int[]{0x3DB07840, 0x00B07840}, new float[]{0f, 1f}, Shader.TileMode.CLAMP));
+                    c.drawCircle(ll + lw * 0.5f, lb - lh * 0.04f, lw * 0.66f, tmpPaint);
+                    tmpPaint.setShader(null);
+                    c.drawBitmap(lu, null, new RectF(ll, lb - lh, ll + lw, lb), petPaint);
+                }
+                c.restoreToCount(sav);
+
+                tmpPaint.setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD));
+                tmpPaint.setTextAlign(Paint.Align.LEFT);
+                tmpPaint.setTextSize(vh * 0.030f);
+                tmpPaint.setColor(0xFF6E340B);
+                c.drawText("萌宠定制", r.left + cw * 0.075f, r.top + ch * 0.48f, tmpPaint);
+                tmpPaint.setTextSize(vh * 0.0183f);
+                tmpPaint.setColor(0xB36E340B);
+                c.drawText("换萌宠 · 我的萌宠", r.left + cw * 0.075f, r.top + ch * 0.48f + vh * 0.030f, tmpPaint);
+            }
+
+            tmpPaint.setStyle(Paint.Style.STROKE);
+            tmpPaint.setStrokeWidth(dp(1.6f));
+            tmpPaint.setColor(0xA6FFFFFF);
+            c.drawRoundRect(r, dp(18), dp(18), tmpPaint);
+            tmpPaint.setStyle(Paint.Style.FILL);
+        }
+
+        // 关于：扁条
+        float ah = vh * 0.080f;
+        float at = top + ch + vh * 0.025f;
+        RectF ar = new RectF(vw * 0.5f - cw * 0.5f, at, vw * 0.5f + cw * 0.5f, at + ah);
+        bgRect[2].set(ar);
+        tmpPaint.setColor(0x26FFFFFF);
+        c.drawRoundRect(ar, dp(18), dp(18), tmpPaint);
+        tmpPaint.setStyle(Paint.Style.STROKE);
+        tmpPaint.setStrokeWidth(dp(1.6f));
+        tmpPaint.setColor(0x8CFFFFFF);
+        c.drawRoundRect(ar, dp(18), dp(18), tmpPaint);
+        tmpPaint.setStyle(Paint.Style.FILL);
+        tmpPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        tmpPaint.setTextAlign(Paint.Align.CENTER);
+        tmpPaint.setTextSize(vh * 0.027f);
+        tmpPaint.setColor(0xF2FFFFFF);
+        Paint.FontMetrics fm = tmpPaint.getFontMetrics();
+        c.drawText("关于", ar.centerX(), ar.centerY() - (fm.ascent + fm.descent) * 0.5f, tmpPaint);
+        tmpPaint.setTextAlign(Paint.Align.CENTER);
+    }
+
+    /** 桌面壁纸页：三张带封面的卡 */
+    private void drawWallCards(Canvas c, float cy) {
+        String[] nm = {"宝可梦主题", "噜噜&噜妹主题", "我的主题"};
+        int[] cov = {R.drawable.cover_poke, R.drawable.cover_pair, R.drawable.cover_c3};
+        float cw = Math.min(vw * 0.22f, vh * 0.46f);
+        float ch = cw * 0.55f;
+        float gap = dp(22);
+        float total = nm.length * cw + (nm.length - 1) * gap;
+        float x0 = (vw - total) * 0.5f;
+        float top = cy - ch * 0.5f;
+        for (int i = 0; i < nm.length; i++) {
+            float l = x0 + i * (cw + gap);
+            RectF r = new RectF(l, top, l + cw, top + ch);
+            bgRect[i].set(r);
+            tmpPaint.setColor(0x33FFFFFF);
+            c.drawRoundRect(r, dp(18), dp(18), tmpPaint);
+            Bitmap b = resBmp(cov[i]);
+            if (b != null) {
+                coverInto(c, b, r, dp(18));
+                int sav = c.save();
+                Path clip = new Path();
+                clip.addRoundRect(r, dp(18), dp(18), Path.Direction.CW);
+                c.clipPath(clip);
+                tmpPaint.setShader(new LinearGradient(0, top + ch * 0.55f, 0, top + ch,
+                        new int[]{0x00000000, 0x59000000, 0x99000000},
+                        new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
+                c.drawRect(r, tmpPaint);
+                tmpPaint.setShader(null);
+                c.restoreToCount(sav);
+            }
+            tmpPaint.setStyle(Paint.Style.STROKE);
+            tmpPaint.setStrokeWidth(dp(1.6f));
+            tmpPaint.setColor(0x8CFFFFFF);
+            c.drawRoundRect(r, dp(18), dp(18), tmpPaint);
+            tmpPaint.setStyle(Paint.Style.FILL);
+            tmpPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+            tmpPaint.setTextAlign(Paint.Align.LEFT);
+            tmpPaint.setTextSize(vh * 0.030f);
+            tmpPaint.setColor(0xFFFFFFFF);
+            tmpPaint.setShadowLayer(dp(6), 0, dp(2), 0xCC000000);
+            c.drawText(nm[i], l + cw * 0.055f, top + ch - dp(16), tmpPaint);
+            tmpPaint.clearShadowLayer();
+        }
+        tmpPaint.setTextAlign(Paint.Align.CENTER);
+    }
+
+    /** 萌宠定制页：萌宠大合照 + 四色条，字用 Q 字体四向居中 */
+    private void drawPetRootCards(Canvas c, float cy) {
+        String[] nm = {"萌宠", "背景"};
+        float cw = Math.min(vw * 0.26f, vh * 0.52f);
+        float ch = cw * 0.50f;
+        float gap = dp(28);
+        float total = nm.length * cw + gap;
+        float x0 = (vw - total) * 0.5f;
+        float top = cy - ch * 0.5f;
+        for (int i = 0; i < 2; i++) {
+            float l = x0 + i * (cw + gap);
+            RectF r = new RectF(l, top, l + cw, top + ch);
+            bgRect[i].set(r);
+            if (i == 0) {
+                Bitmap b = resBmp(R.drawable.petgroup);
+                if (b != null) {
+                    coverInto(c, b, r, dp(18));
+                } else {
+                    tmpPaint.setColor(0x33FFFFFF);
+                    c.drawRoundRect(r, dp(18), dp(18), tmpPaint);
+                }
+            } else {
+                int sav = c.save();
+                Path clip = new Path();
+                clip.addRoundRect(r, dp(18), dp(18), Path.Direction.CW);
+                c.clipPath(clip);
+                float bw = cw / 4f;
+                for (int j = 0; j < 4; j++) {
+                    float bl = l + j * bw;
+                    tmpPaint.setShader(new LinearGradient(bl, top, bl, top + ch,
+                            new int[]{PAL_BAR[j][0], PAL_BAR[j][1]}, null, Shader.TileMode.CLAMP));
+                    c.drawRect(bl, top, bl + bw + 1f, top + ch, tmpPaint);
+                    tmpPaint.setShader(null);
+                    if (j > 0) {
+                        tmpPaint.setColor(0x28000000);
+                        c.drawRect(bl - 1f, top, bl + 1f, top + ch, tmpPaint);
+                    }
+                }
+                tmpPaint.setShader(new RadialGradient(r.centerX(), r.centerY(), cw * 0.48f,
+                        new int[]{0x8C000000, 0x33000000, 0x00000000},
+                        new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
+                c.drawRect(r, tmpPaint);
+                tmpPaint.setShader(null);
+                c.restoreToCount(sav);
+            }
+            tmpPaint.setStyle(Paint.Style.STROKE);
+            tmpPaint.setStrokeWidth(dp(1.6f));
+            tmpPaint.setColor(0xA6FFFFFF);
+            c.drawRoundRect(r, dp(18), dp(18), tmpPaint);
+            tmpPaint.setStyle(Paint.Style.FILL);
+
+            tmpPaint.setTypeface(cuteFace != null ? cuteFace
+                    : Typeface.create("sans-serif-black", Typeface.BOLD));
+            tmpPaint.setTextAlign(Paint.Align.CENTER);
+            tmpPaint.setTextSize(vh * 0.055f);
+            tmpPaint.setColor(0xFFFFFFFF);
+            tmpPaint.setShadowLayer(dp(7), dp(1.5f), dp(2.5f), 0xCC000000);
+            Paint.FontMetrics fm = tmpPaint.getFontMetrics();
+            c.drawText(nm[i], r.centerX(), r.centerY() - (fm.ascent + fm.descent) * 0.5f, tmpPaint);
+            tmpPaint.clearShadowLayer();
+        }
+        tmpPaint.setTextAlign(Paint.Align.CENTER);
+    }
+
+    /** 关于页：浅色卡片 + 左右两栏 */
+    private void drawAboutCard(Canvas c) {
+        float cw = vw * 0.84f, chh = vh * 0.76f;
+        RectF r = new RectF((vw - cw) * 0.5f, (vh - chh) * 0.5f,
+                (vw + cw) * 0.5f, (vh + chh) * 0.5f);
+        tmpPaint.setStyle(Paint.Style.FILL);
+        tmpPaint.setColor(0xF7F7F5FC);
+        c.drawRoundRect(r, dp(26), dp(26), tmpPaint);
+
+        tmpPaint.setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD));
+        tmpPaint.setTextAlign(Paint.Align.CENTER);
+        tmpPaint.setTextSize(vh * 0.030f);
+        tmpPaint.setColor(0xFF2B2B33);
+        c.drawText("关于", r.centerX(), r.top + dp(58), tmpPaint);
+
+        tmpPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        tmpPaint.setTextSize(vh * 0.0192f);
+        tmpPaint.setColor(0xFF6A6A78);
+        c.drawText("作者：噜噜大王、Zgaiss", r.centerX(), r.top + dp(104), tmpPaint);
+
+        tmpPaint.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+        tmpPaint.setTextSize(vh * 0.0172f);
+        tmpPaint.setColor(0xFF5B4BC4);
+        c.drawText("仓库：https://github.com/eat-McDonald/mengcong-pet", r.centerX(), r.top + dp(140), tmpPaint);
+
+        tmpPaint.setColor(0x22000000);
+        c.drawRect(r.left + dp(60), r.top + dp(158), r.right - dp(60), r.top + dp(159.5f), tmpPaint);
+
+        float colGap = dp(44);
+        float colW = (cw - dp(140) - colGap) * 0.5f;
+        float lx = r.left + dp(70);
+        float rx = r.centerX() + colGap * 0.5f;
+        float y0 = r.top + dp(196);
+
+        float y = y0;
+        y = drawBlock(c, lx, y, colW, "开源声明",
+                "本项目开源免费，仅限个人学习与车机自用；禁止倒卖、加价转售或作为付费服务的一部分分发。源码以 MIT 许可证发布，保留署名即可自由使用。");
+        y = drawBlock(c, lx, y + dp(20), colW, "免责声明",
+                "本应用为个人作品，与汽车厂商无关，非官方出品；开启 ADB、安装第三方应用的风险由使用者自行承担，作者不承担由此产生的任何直接或间接损失。");
+        drawBlock(c, lx, y + dp(20), colW, "鸣谢",
+                "感谢技术支持：可达鸭、很好吃、Hades；以及所有帮忙测试、反馈问题的车友。");
+
+        float ry = y0;
+        ry = drawBlock(c, rx, ry, colW, "第三方素材",
+                "背景视频素材版权归各自权利人，仅用于个人车机展示，不用于商业用途。角色立绘由作者使用 AI 生成并二次加工，其余界面元素自制。");
+        drawBlock(c, rx, ry + dp(20), colW, "隐私",
+                "不收集、不上传任何个人信息，无网络请求、无统计埋点。扫码上传只在局域网内进行，且由你主动发起。");
+
+        tmpPaint.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+        tmpPaint.setTextAlign(Paint.Align.CENTER);
+        tmpPaint.setTextSize(vh * 0.0165f);
+        tmpPaint.setColor(0xFF9A9AA6);
+        c.drawText("点空白处关闭", r.centerX(), r.bottom - dp(26), tmpPaint);
+        tmpPaint.setTextAlign(Paint.Align.LEFT);
+        tmpPaint.setStyle(Paint.Style.FILL);
+    }
+
+    /** 关于页的小节：标题 + 黄色短横 + 自动换行正文，返回下一段的 y */
+    private float drawBlock(Canvas c, float x, float y, float w, String head, String body) {
+        tmpPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        tmpPaint.setTextAlign(Paint.Align.LEFT);
+        tmpPaint.setTextSize(vh * 0.0202f);
+        tmpPaint.setColor(0xFF3A3A46);
+        c.drawText(head, x, y, tmpPaint);
+        tmpPaint.setColor(0xFFFFC73D);
+        c.drawRect(x, y + dp(9), x + dp(32), y + dp(13), tmpPaint);
+
+        tmpPaint.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+        tmpPaint.setTextSize(vh * 0.0172f);
+        tmpPaint.setColor(0xFF4E4E5A);
+        float lh = vh * 0.0286f;
+        float yy = y + lh * 1.45f;
+        String rest = body;
+        int guard = 0;
+        while (rest.length() > 0 && guard++ < 16) {
+            int cut = rest.length();
+            while (cut > 1 && tmpPaint.measureText(rest.substring(0, cut)) > w) cut--;
+            c.drawText(rest.substring(0, cut), x, yy, tmpPaint);
+            rest = rest.substring(cut);
+            yy += lh;
+        }
+        return yy;
+    }
+
     private void drawBgMenu(Canvas c) {
         // 1/3 分屏：双击时钟只弹「定制萌宠」，没有自定义背景
         if (narrow) {
@@ -2198,6 +2569,13 @@ public class PetView extends View {
         tmpPaint.setColor(bgPage == PG_COLOR ? 0x3312101C : 0x9E12101C);
         c.drawRect(0, 0, vw, vh, tmpPaint);
 
+        if (bgPage == PG_TOP) drawFakeWarn(c);
+        if (bgPage == PG_ABOUT) {
+            drawAboutCard(c);
+            tmpPaint.setTextAlign(Paint.Align.LEFT);
+            return;
+        }
+
         tmpPaint.setTextAlign(Paint.Align.CENTER);
         tmpPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         tmpPaint.setTextSize(vh * 0.033f);
@@ -2213,14 +2591,11 @@ public class PetView extends View {
         // 视频多于 3 段时整排下移，避开左上角时钟
         float cy = (bgPage == PG_VIDEOS && pageCount() >= 3) ? vh * 0.60f : vh * 0.48f;
         if (bgPage == PG_TOP) {
-            float cw = Math.min(vw * 0.26f, vh * 0.52f);
-            drawCards(c, new String[]{"自定义背景", "定制萌宠"}, cw, cw * 0.50f, dp(28), cy);
+            drawTopMenu(c);
         } else if (bgPage == PG_WALL) {
-            float cw = Math.min(vw * 0.22f, vh * 0.46f);
-            drawCards(c, GRP_NAME, cw, cw * 0.55f, dp(22), cy);
+            drawWallCards(c, cy);
         } else if (bgPage == PG_PETROOT) {
-            float cw = Math.min(vw * 0.26f, vh * 0.52f);
-            drawCards(c, new String[]{"萌宠", "背景"}, cw, cw * 0.50f, dp(28), cy);
+            drawPetRootCards(c, cy);
         } else if (bgPage == PG_VIDEOS && videoGroup == 2) {
             drawCustomCards(c, cy);
         } else if (bgPage == PG_VIDEOS) {

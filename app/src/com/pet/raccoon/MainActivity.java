@@ -706,10 +706,10 @@ public class MainActivity extends Activity implements PetView.BgHost {
 
     private void showUploadPanel(final boolean forPet) {
         if (uploadPanel != null) return;
-        // 先确认车机是不是连在同一个局域网：蜂窝网/虚拟网卡的地址手机根本到不了
+        // 只认车机连别人 Wi-Fi 的地址：没连上就没有可扫的网址，直接提示
         java.util.List<String> ips = UploadServer.localIps(this);
         if (ips.isEmpty()) {
-            toast("车机现在没有局域网地址，先连上 Wi-Fi 或手机热点再试");
+            toast("车机没连 Wi-Fi，扫码上传用不了；先让车机连上手机热点或路由器再点");
             return;
         }
         final String ip = ips.get(0);

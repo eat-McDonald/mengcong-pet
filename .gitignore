@@ -1,4 +1,4 @@
-﻿# build output
+# build output
 build/
 *.apk
 *.idsig
@@ -12,3 +12,4 @@ dl/
 # previews (keep launcher icon)
 *.png
 !app/res/mipmap-xxxhdpi/ic_launcher.png
+!app/res/drawable-nodpi/lulu_probe.png

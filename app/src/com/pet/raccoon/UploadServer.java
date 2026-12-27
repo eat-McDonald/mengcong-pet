@@ -345,35 +345,32 @@ public class UploadServer {
     }
 
     /**
-     * 按「别人能不能连到」排序返回地址：
-     * 1) 车机作为客户端连着的 Wi-Fi / 有线（手机在同一网里，必通）
-     * 2) 其它真实网卡
-     * 3) 车机自己热点（只有手机连车机热点时才通）
+     * 只返回「车机作为客户端连着的 Wi-Fi」的地址（wlan 的 STA 地址）。
+     * 车机自己开的热点（ap0/softap）、p2p、蜂窝、虚拟网卡一律不返回 ——
+     * 手机上扫到那些地址根本连不上，不如不给。
      */
     public static java.util.List<String> localIps() {
         return localIps(null);
     }
 
     public static java.util.List<String> localIps(Context ctx) {
-        java.util.List<String> sta = new java.util.ArrayList<String>();
-        java.util.List<String> ap = new java.util.ArrayList<String>();
+        java.util.List<String> out = new java.util.ArrayList<String>();
 
-        // 1) 当前「活动网络」的地址最可靠：车机连热点时它就是 wlan 的地址
+        // 1) 活动网络是 Wi-Fi（车机连热点 / 连路由器）时，这个地址最可靠
         if (ctx != null) {
             try {
                 android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
                         ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
                 android.net.Network n = cm.getActiveNetwork();
                 android.net.NetworkCapabilities nc = cm.getNetworkCapabilities(n);
-                if (nc != null && (nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
-                        || nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET))) {
+                if (nc != null && nc.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) {
                     android.net.LinkProperties lp = cm.getLinkProperties(n);
                     if (lp != null) {
                         for (android.net.LinkAddress la : lp.getLinkAddresses()) {
                             InetAddress a = la.getAddress();
                             if (a instanceof Inet4Address && !a.isLoopbackAddress()) {
                                 String ip = a.getHostAddress();
-                                if (isLanIp(ip) && !sta.contains(ip)) sta.add(ip);
+                                if (isLanIp(ip) && !out.contains(ip)) out.add(ip);
                             }
                         }
                     }
@@ -381,34 +378,26 @@ public class UploadServer {
             } catch (Throwable ignore) { }
         }
 
+        // 2) 兜底：只认 wlan* 网卡；ap0 / softap / swlan / p2p / 蜂窝 / 虚拟网卡全部跳过
         try {
             Enumeration<NetworkInterface> ifs = NetworkInterface.getNetworkInterfaces();
             while (ifs != null && ifs.hasMoreElements()) {
                 NetworkInterface ni = ifs.nextElement();
                 if (!ni.isUp() || ni.isLoopback()) continue;
                 String nm = ni.getName() == null ? "" : ni.getName().toLowerCase(Locale.US);
-                // 蜂窝、虚拟、点对点一律不要
-                if (nm.startsWith("rmnet") || nm.startsWith("dummy") || nm.startsWith("tun")
-                        || nm.startsWith("ccmni") || nm.startsWith("p2p") || nm.startsWith("veth")
-                        || nm.startsWith("docker") || nm.startsWith("sit") || nm.startsWith("ip6tnl")) continue;
-                // 车机自己开的热点：只有手机连它才通，排到最后
-                boolean isAp = nm.startsWith("ap") || nm.startsWith("softap")
-                        || nm.startsWith("swlan") || nm.contains("softap");
+                if (!nm.startsWith("wlan")) continue;
                 Enumeration<InetAddress> as = ni.getInetAddresses();
                 while (as.hasMoreElements()) {
                     InetAddress ad = as.nextElement();
                     if (ad instanceof Inet4Address && !ad.isLoopbackAddress() && !ad.isLinkLocalAddress()) {
                         String ip = ad.getHostAddress();
-                        if (!isLanIp(ip)) continue;
-                        java.util.List<String> box = isAp ? ap : sta;
-                        if (!sta.contains(ip) && !ap.contains(ip)) box.add(ip);
+                        if (isLanIp(ip) && !out.contains(ip)) out.add(ip);
                     }
                 }
             }
         } catch (Throwable ignore) { }
 
-        sta.addAll(ap);
-        return sta;
+        return out;
     }
 
     public static String result(String msg, boolean ok) {
