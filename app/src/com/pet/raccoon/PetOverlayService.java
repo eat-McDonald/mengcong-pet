@@ -79,7 +79,9 @@ public class PetOverlayService extends Service {
         screenH = sz.y > 0 ? sz.y : getResources().getDisplayMetrics().heightPixels;
 
         // 宠物盒子：高度取屏幕 26%，宽度按立绘比例，多留一点空间给跳跃和摇摆
-        int petH = Math.round(screenH * 0.26f);
+        // 比例可在菜单「设置 → 悬浮大小」里调（60%~150%）
+        float fk = Math.max(0.5f, Math.min(1.7f, PetView.floatPct / 100f));
+        int petH = Math.round(screenH * 0.26f * fk);
         int petW = Math.round(petH * 0.679f);
         int boxW = Math.round(petW * 1.18f);
         int boxH = Math.round(petH * 1.14f);

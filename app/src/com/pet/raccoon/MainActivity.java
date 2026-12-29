@@ -99,6 +99,16 @@ public class MainActivity extends Activity implements PetView.BgHost {
         root.addView(pet, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         setContentView(root);
+        // 窗口尺寸真正变化后（全屏 <-> 2/3 分屏、自由窗口拖动、旋转）重新适配视频。
+        // 系统回调里读到的 root 宽高往往是布局前的旧值，这里等布局完成再算。
+        root.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override public void onLayoutChange(View v, int left, int top, int right, int bottom,
+                                                 int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
+                    refitVideo();
+                }
+            }
+        });
         getWindow().setLayout(WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT);
         videoView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
@@ -106,7 +116,7 @@ public class MainActivity extends Activity implements PetView.BgHost {
                 if (wantVideo >= 0) startVideo(wantVideo);
             }
             @Override public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int h) {
-                if (player != null) fitVideo(player.getVideoWidth(), player.getVideoHeight());
+                refitVideo();
             }
             @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture st) { return true; }
             @Override public void onSurfaceTextureUpdated(SurfaceTexture st) { }
@@ -238,6 +248,11 @@ public class MainActivity extends Activity implements PetView.BgHost {
 
     /** 切到后台：把萌宠挂到桌面上 */
     private void showOverlay() {
+        boolean want = getSharedPreferences("pet", MODE_PRIVATE).getBoolean("set_float_on", true);
+        if (!want) {
+            hideOverlay();
+            return;
+        }
         if (!Settings.canDrawOverlays(this)) {
             if (!overlayHinted) {
                 overlayHinted = true;
@@ -290,6 +305,7 @@ public class MainActivity extends Activity implements PetView.BgHost {
         super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig);
         applyImmersiveMode();
         applyXpAreaImmersive();
+        refitVideo();
     }
 
     @Override
@@ -297,7 +313,7 @@ public class MainActivity extends Activity implements PetView.BgHost {
         super.onConfigurationChanged(newConfig);
         // 分屏尺寸变化只重排，不重建，宠物动画不中断
         if (pet != null) pet.requestLayout();
-        if (player != null) fitVideo(player.getVideoWidth(), player.getVideoHeight());
+        refitVideo();
         applyImmersiveMode();
     }
 
@@ -338,6 +354,7 @@ public class MainActivity extends Activity implements PetView.BgHost {
             pet.setCustomImage(null);
             return;
         }
+        applyFit(custFiles[i]);
         if (custTypes[i] == 0) {
             pet.setCustomImage(null);
             startVideoFile(custFiles[i]);
@@ -350,8 +367,10 @@ public class MainActivity extends Activity implements PetView.BgHost {
     @Override
     public void deleteCustom(int i) {
         if (i < 0 || i >= custFiles.length) return;
+        String delName = new File(custFiles[i]).getName();
         int cur = pet.customIndex();
         try { new File(custFiles[i]).delete(); } catch (Throwable ignore) { }
+        BgFit.remove(this, delName);
         loadCustom();
         if (pet.isCustomBg()) {
             if (cur == i) {
@@ -374,7 +393,10 @@ public class MainActivity extends Activity implements PetView.BgHost {
         }
     }
 
+    private int curVideoIdx = -1;   // 当前在播的内置视频序号（-1=自定义/没有）
+
     private void startVideo(int idx) {
+        curVideoIdx = idx;
         wantVideo = idx;
         if (videoView == null) return;
         if (narrowNow) return;   // 1/3 分屏时只显示萌宠，不播视频
@@ -394,6 +416,7 @@ public class MainActivity extends Activity implements PetView.BgHost {
             player.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                 @Override public void onPrepared(MediaPlayer mp) {
                     fitVideo(mp.getVideoWidth(), mp.getVideoHeight());
+                    refitVideo();
                     mp.start();
                     videoView.setAlpha(1f);
                 }
@@ -411,15 +434,46 @@ public class MainActivity extends Activity implements PetView.BgHost {
         }
     }
 
-    /** 视频等比放大铺满整屏：不变形，多出来的边裁掉 */
+    /** 视频等比放大铺满整屏：不变形，多出来的边裁掉；位置/缩放只对「自己传的视频」生效 */
     private void fitVideo(int vw, int vh) {
         if (vw <= 0 || vh <= 0 || root == null || root.getWidth() == 0) return;
         float rw = root.getWidth(), rh = root.getHeight();
-        float fit = Math.max(rw / (float) vw, rh / (float) vh);
+        // 内置壁纸只用铺满，不叠加用户给自定义素材调过的缩放/位置
+        boolean custom = pet != null && pet.isCustomVideo();
+        float[] f = (custom && pet != null) ? pet.currentFit() : new float[]{1f, 0f, 0f};
+        // 小智骑单车（bg4）：窄窗口下贴最右边裁，左边多出的部分裁掉，主体不被切
+        if (!custom && curVideoIdx == 3) f = new float[]{1f, 1f, 0f};
+        float zoom = f[0] < 1f ? 1f : f[0];
+        float base = Math.max(rw / (float) vw, rh / (float) vh) * zoom;
+        float dw = vw * base, dh = vh * base;
         videoView.setPivotX(rw * 0.5f);
         videoView.setPivotY(rh * 0.5f);
-        videoView.setScaleX(vw * fit / rw);
-        videoView.setScaleY(vh * fit / rh);
+        videoView.setScaleX(dw / rw);
+        videoView.setScaleY(dh / rh);
+        // 位置：0 = 居中，-1 贴左(上)边，1 贴右(下)边
+        videoView.setTranslationX(-(dw - rw) * f[1] * 0.5f);
+        videoView.setTranslationY(-(dh - rh) * f[2] * 0.5f);
+    }
+
+    /* 等本轮 layout 结束再重算视频尺寸，避免拿到旧窗口宽高（分屏切换会踩这个坑） */
+    private boolean refitQueued = false;
+    private void refitVideo() {
+        if (player == null || root == null) return;
+        int vw = player.getVideoWidth(), vh = player.getVideoHeight();
+        if (vw <= 0 || vh <= 0) return;
+        if (root.getWidth() > 0 && root.getHeight() > 0) fitVideo(vw, vh);
+        if (refitQueued) return;
+        refitQueued = true;
+        root.post(new Runnable() {
+            @Override public void run() {
+                refitQueued = false;
+                if (player == null) return;
+                int w = player.getVideoWidth(), h = player.getVideoHeight();
+                if (w <= 0 || h <= 0) return;
+                fitVideo(w, h);
+                if (pet != null) pet.requestLayout();
+            }
+        });
     }
 
     private void releasePlayer() {
@@ -568,6 +622,25 @@ public class MainActivity extends Activity implements PetView.BgHost {
         }
         if (pet != null) pet.setCustomItems(custNames, custTypes, new Bitmap[n]);
         loadCustomThumbs();
+        refreshFitForCurrent();
+    }
+
+    /** 把某个素材存好的画面适配参数灌进 PetView（全屏一套、2/3 分屏一套） */
+    private void applyFit(String path) {
+        if (pet == null || path == null) return;
+        String name = new File(path).getName();
+        pet.setCustomFit(
+                BgFit.read(this, name, BgFit.M_FULL),
+                BgFit.read(this, name, BgFit.M_TWO3));
+        refitVideo();
+    }
+
+    /** 当前正在用的自定义素材，参数可能刚在手机上改过，重灌一次 */
+    private void refreshFitForCurrent() {
+        if (pet == null || !pet.isCustomBg()) return;
+        int i = pet.customIndex();
+        if (i < 0 || i >= custFiles.length) return;
+        applyFit(custFiles[i]);
     }
 
     private void loadCustomThumbs() {
@@ -671,6 +744,7 @@ public class MainActivity extends Activity implements PetView.BgHost {
 
     /** 播手机传上来的视频文件（和内置视频同一套 TextureView 流程） */
     private void startVideoFile(String path) {
+        curVideoIdx = -1;
         if (videoView == null) return;
         if (narrowNow) return;
         videoView.setVisibility(View.VISIBLE);
@@ -686,6 +760,7 @@ public class MainActivity extends Activity implements PetView.BgHost {
             player.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                 @Override public void onPrepared(MediaPlayer mp) {
                     fitVideo(mp.getVideoWidth(), mp.getVideoHeight());
+                    refitVideo();
                     mp.start();
                     videoView.setAlpha(1f);
                 }
@@ -733,16 +808,32 @@ public class MainActivity extends Activity implements PetView.BgHost {
                                     closeUploadPanel();
                                     toast(r == 1
                                             ? "加好了：进「换宠」面板第二行最后一只就是它"
-                                            : "加进去了，但照片没有透明底，会带一块方底；想让它是 Q 版萌宠，把照片发我出透明底图");
+                                            : "加进去了，但照片没有透明底，会带一块方底；想让它是 Q 版萌宠，扫右边那个自动生成的码");
                                 } else if (r == 3) {
                                     toast("换宠面板已经有 6 只了，先删一只（文件管理 my_pets 目录）再传");
                                 } else {
                                     toast("这张图没读出来，换成 png 或 jpg 再试");
                                 }
                             } else {
+                                // 不自动关面板：手机上还要接着拖画面位置，关了服务器就断了
                                 loadCustom();
+                                toast("传好了，在手机上拖好位置点保存，再关这个面板");
+                            }
+                        }
+                    });
+                }
+
+                /** 扫码拍照 → 车机本地算力生成 Q 版 → 直接当萌宠 */
+                @Override public void onAutoPet(final String fileName) {
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            if (pet != null) {
+                                pet.reloadMyPets();
+                                pet.selectLastMyPet();
                                 closeUploadPanel();
-                                toast("已加到「自定义背景 → 自定义」里");
+                                toast("本地生成好了：换宠面板第二行最后一只就是它");
+                            } else {
+                                toast("生成好了，回主界面「换宠」面板看看");
                             }
                         }
                     });
@@ -778,36 +869,62 @@ public class MainActivity extends Activity implements PetView.BgHost {
         card.addView(t1);
 
         TextView t2 = new TextView(this);
-        t2.setText(forPet ? "连同一 Wi-Fi 扫码，传透明底 PNG 最好" : "手机连同一个 Wi-Fi，扫下面的码");
+        t2.setText(forPet ? "左边传现成透明底图，右边传普通照片、车机本地算" : "手机连同一个 Wi-Fi，扫下面的码");
         t2.setTextSize(14);
         t2.setTextColor(0xFF6F6885);
         t2.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp2.topMargin = dp(8);
-        lp2.bottomMargin = dp(14);
+        lp2.topMargin = dp(10);
+        lp2.bottomMargin = dp(18);
         card.addView(t2, lp2);
 
-        ImageView qr = new ImageView(this);
-        Bitmap qb = QrUtil.make(url, 480);
-        if (qb != null) {
-            qr.setImageBitmap(qb);
-        } else {
-            toast("二维码没生成出来，直接输下面的网址");
-        }
-        LinearLayout.LayoutParams lp3 = new LinearLayout.LayoutParams(dp(280), dp(280));
-        lp3.gravity = Gravity.CENTER_HORIZONTAL;
-        card.addView(qr, lp3);
+        String urlQ = url + "q";
+        if (forPet) {
+            // 两个入口：①自己传现成的透明底 PNG ②传普通照片、车机本地算力自动生成 Q 版
+            int qs = dp(300);
+            LinearLayout qrow = new LinearLayout(this);
+            qrow.setOrientation(LinearLayout.HORIZONTAL);
+            qrow.setGravity(Gravity.CENTER_HORIZONTAL);
+            qrow.addView(qrBox("① 自己传 PNG", url, "传现成的透明底图，1:1 使用", qs));
+            qrow.addView(qrBox("② 拍照自动生成", urlQ, "车机本地算力，离线出图", qs));
+            card.addView(qrow);
 
-        TextView t3 = new TextView(this);
-        t3.setText(url);
-        t3.setTextSize(15);
-        t3.setTextColor(0xFF3B3363);
-        t3.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams lp4 = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp4.topMargin = dp(10);
-        card.addView(t3, lp4);
+            TextView t3 = new TextView(this);
+            t3.setText("① " + url + "\n② " + urlQ);
+            t3.setTextSize(13);
+            t3.setTextColor(0xFF3B3363);
+            t3.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams lp4 = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            lp4.topMargin = dp(14);
+            card.addView(t3, lp4);
+        } else {
+            int qsBg = dp(300);
+            ImageView qr = new ImageView(this);
+            Bitmap qb = QrUtil.make(url, qsBg);
+            if (qb != null) {
+                qr.setImageBitmap(qb);
+                qsBg = qb.getWidth();
+            } else {
+                toast("二维码没生成出来，直接输下面的网址");
+            }
+            qr.setScaleType(ImageView.ScaleType.FIT_XY);
+            qr.setBackgroundColor(0xFFFFFFFF);
+            LinearLayout.LayoutParams lp3 = new LinearLayout.LayoutParams(qsBg, qsBg);
+            lp3.gravity = Gravity.CENTER_HORIZONTAL;
+            card.addView(qr, lp3);
+
+            TextView t3 = new TextView(this);
+            t3.setText(url);
+            t3.setTextSize(13);
+            t3.setTextColor(0xFF3B3363);
+            t3.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams lp4 = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            lp4.topMargin = dp(12);
+            card.addView(t3, lp4);
+        }
 
         TextView t4 = new TextView(this);
         t4.setText(forPet
@@ -816,15 +933,15 @@ public class MainActivity extends Activity implements PetView.BgHost {
         t4.setTextSize(12);
         t4.setTextColor(0xFF7B7490);
         t4.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams lp5 = new LinearLayout.LayoutParams(dp(400),
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp5.topMargin = dp(10);
+        LinearLayout.LayoutParams lp5 = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp5.topMargin = dp(12);
         t4.setLayoutParams(lp5);
         card.addView(t4);
 
         TextView close = new TextView(this);
         close.setText("关闭");
-        close.setTextSize(16);
+        close.setTextSize(19);
         close.setTextColor(0xFFFFFFFF);
         close.setGravity(Gravity.CENTER);
         GradientDrawable bd = new GradientDrawable();
@@ -832,7 +949,7 @@ public class MainActivity extends Activity implements PetView.BgHost {
         bd.setCornerRadius(dp(20));
         close.setBackground(bd);
         LinearLayout.LayoutParams lp6 = new LinearLayout.LayoutParams(dp(180), dp(46));
-        lp6.topMargin = dp(18);
+        lp6.topMargin = dp(22);
         lp6.gravity = Gravity.CENTER_HORIZONTAL;
         close.setLayoutParams(lp6);
         close.setOnClickListener(new View.OnClickListener() {
@@ -856,6 +973,50 @@ public class MainActivity extends Activity implements PetView.BgHost {
                 }
             }
         }, 800);
+    }
+
+    /** 面板上的一个二维码方块：标题 + 码 + 一行说明；qs 为码的像素边长 */
+    private LinearLayout qrBox(String title, String url, String hint, int qs) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        blp.leftMargin = dp(20);
+        blp.rightMargin = dp(20);
+        box.setLayoutParams(blp);
+
+        TextView a = new TextView(this);
+        a.setText(title);
+        a.setTextSize(20);
+        a.setTextColor(0xFF2B2440);
+        a.setGravity(Gravity.CENTER);
+        box.addView(a);
+
+        int px = qs;
+        ImageView iv = new ImageView(this);
+        Bitmap b = QrUtil.make(url, px);
+        if (b != null) {
+            iv.setImageBitmap(b);
+            px = b.getWidth();
+        }
+        iv.setScaleType(ImageView.ScaleType.FIT_XY);
+        iv.setBackgroundColor(0xFFFFFFFF);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(px, px);
+        ilp.topMargin = dp(10);
+        ilp.gravity = Gravity.CENTER_HORIZONTAL;
+        box.addView(iv, ilp);
+
+        TextView c = new TextView(this);
+        c.setText(hint);
+        c.setTextSize(15);
+        c.setTextColor(0xFF7B7490);
+        c.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(px,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        clp.topMargin = dp(8);
+        box.addView(c, clp);
+        return box;
     }
 
     private void closeUploadPanel() {

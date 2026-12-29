@@ -27,9 +27,13 @@ public class UploadServer {
 
     public interface Listener {
         void onUploaded(String fileName);
+        /** /q 拍照自动生成完成，返回落进 my_pets 的 PNG 文件名 */
+        void onAutoPet(String fileName);
     }
 
     private final File dir;
+    /** /q 自动生成模式：原图先落这里，不污染 my_pets */
+    private final File qSrcDir;
     private final int port;
     private final Listener listener;
     private final Context ctx;
@@ -45,6 +49,9 @@ public class UploadServer {
     public UploadServer(Context ctx, int port, Listener l, String subDir, boolean petMode) {
         File d = new File(ctx.getFilesDir(), subDir);
         if (!d.exists()) d.mkdirs();
+        File qd = new File(ctx.getFilesDir(), "qsrc");
+        if (!qd.exists()) qd.mkdirs();
+        this.qSrcDir = qd;
         this.dir = d;
         this.port = port;
         this.listener = l;
@@ -132,6 +139,13 @@ public class UploadServer {
         String text = new String(head.toByteArray(), "ISO-8859-1");
         String[] lines = text.split("\r\n");
         String reqLine = lines.length > 0 ? lines[0] : "";
+        String path = "/";
+        try {
+            String[] seg = reqLine.split(" ");
+            if (seg.length > 1 && seg[1].length() > 0) path = seg[1];
+        } catch (Throwable ignore) { }
+        // /q = 拍照自动生成 Q 版（车机本地算力）；其它路径=原样上传
+        final boolean auto = path.startsWith("/q");
         int contentLength = 0;
         String ctype = "";
         for (int i = 1; i < lines.length; i++) {
@@ -170,8 +184,18 @@ public class UploadServer {
                     txt = "读日志失败：" + e;
                 }
                 respond(s, 200, "text/plain; charset=utf-8", txt.getBytes("UTF-8"));
+            } else if (path.startsWith("/frame")) {
+                // 视频拿车机抽的第一帧当底片：手机不用下整段视频，拖位置也不卡
+                serveFrame(s, queryOf(path, "name"));
+            } else if (path.startsWith("/media")) {
+                // 把素材本体吐给手机，调整页里拿它当预览底片
+                serveMedia(s, queryOf(path, "name"));
+            } else if (path.startsWith("/fit")) {
+                // 画面适配页：拖位置、缩放，全屏与 2/3 分屏各存一套
+                respond(s, 200, "text/html; charset=utf-8", pageFit(queryOf(path, "name")).getBytes("UTF-8"));
             } else {
-                respond(s, 200, "text/html; charset=utf-8", (petMode ? PAGE_PET : PAGE).getBytes("UTF-8"));
+                String page = auto ? PAGE_Q : (petMode ? PAGE_PET : pageMain());
+                respond(s, 200, "text/html; charset=utf-8", page.getBytes("UTF-8"));
             }
             return;
         }
@@ -191,22 +215,77 @@ public class UploadServer {
             got += r;
         }
         String boundary = boundaryOf(ctype);
+        // 调整页保存：小表单，不是文件
+        if (path.startsWith("/fit")) {
+            String form = new String(body, 0, got, "UTF-8");
+            String nm = formOf(form, "name");
+            String m = formOf(form, "m");
+            boolean ok = nm != null && nm.length() > 0 && nm.indexOf('/') < 0
+                    && (BgFit.M_FULL.equals(m) || BgFit.M_TWO3.equals(m));
+            if (ok) {
+                BgFit.save(ctx, nm, m, numOf(formOf(form, "z"), 1f),
+                        numOf(formOf(form, "x"), 0f), numOf(formOf(form, "y"), 0f));
+            }
+            respond(s, 200, "application/json; charset=utf-8",
+                    (ok ? "{\"ok\":1}" : "{\"ok\":0}").getBytes("UTF-8"));
+            return;
+        }
         String saved = null;
         if (boundary != null) {
-            try { saved = parseAndSave(body, boundary); } catch (Throwable e) { Log.w(TAG, "parse: " + e); }
+            try { saved = parseAndSave(body, boundary, auto); } catch (Throwable e) { Log.w(TAG, "parse: " + e); }
+        }
+        // 拍照自动生成：车机本地算力出图，直接落 my_pets，回车上就是一只新萌宠
+        if (auto) {
+            if (saved == null) {
+                respond(s, 200, "text/html; charset=utf-8",
+                        result("这张图没读到，换 png / jpg / webp 再试", false).getBytes("UTF-8"));
+            } else {
+                String gen = null;
+                String extra = "";
+                try {
+                    gen = makeQLocal(saved);
+                } catch (Throwable e) {
+                    extra = "<br>本地生成出错：" + e;
+                }
+                if (gen == null) {
+                    respond(s, 200, "text/html; charset=utf-8",
+                            result("照片收到了，但没生成出来（可能没有人脸，或图太小）" + extra, false).getBytes("UTF-8"));
+                } else {
+                    if (listener != null) listener.onAutoPet(gen);
+                    respond(s, 200, "text/html; charset=utf-8",
+                            result("已在本机算好 Q 版：<br>" + gen
+                                    + "<br>回车上「换宠」面板第二行最后一只就是它。", true).getBytes("UTF-8"));
+                }
+            }
+            return;
         }
         String pageHtml;
         if (saved == null) {
             pageHtml = result(petMode ? "这个文件类型不支持，换 png / jpg / webp" : "这个文件类型不支持，换 mp4 或 jpg/png", false);
+        } else if (!petMode) {
+            // 自定义素材：传完直接进调整页，让用户自己把想露的画面拖进框里
+            pageHtml = goFit(saved);
         } else {
             String low = saved.toLowerCase(Locale.US);
             boolean alpha = low.endsWith(".png") || low.endsWith(".webp");
-            pageHtml = result(petMode
-                    ? "已收到：" + saved + "<br>回车上看看，「换宠」面板第二行最后一只就是它。"
-                      + (alpha ? "" : "<br>照片没有透明底，会带一块方底；想要干净的 Q 版萌宠，把照片发给豆包出透明底 PNG 再传。")
-                    : "已保存：" + saved + "<br>回车上「自定义背景」里就能选到它了。", true);
+            pageHtml = result("已收到：" + saved + "<br>回车上看看，「换宠」面板第二行最后一只就是它。"
+                    + (alpha ? "" : "<br>照片没有透明底，会带一块方底；想要干净的 Q 版萌宠，把照片发给豆包出透明底 PNG 再传。"), true);
         }
         respond(s, 200, "text/html; charset=utf-8", pageHtml.getBytes("UTF-8"));
+    }
+
+    /** 传完跳调整页：网页里带 meta refresh，旧内核也能跳 */
+    private static String goFit(String name) {
+        String enc;
+        try { enc = java.net.URLEncoder.encode(name, "UTF-8"); } catch (Throwable t) { enc = name; }
+        return "<!doctype html><html><head><meta charset='utf-8'>"
+                + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                + "<meta http-equiv='refresh' content='0;url=/fit?name=" + enc + "'>"
+                + "</head><body style='font-family:-apple-system,sans-serif;text-align:center;"
+                + "padding:40px 20px;color:#2b2440;background:#f4f2fa'>"
+                + "传好了，正在打开调整画面…"
+                + "<br><br><a href='/fit?name=" + enc + "' style='color:#7a6bd6;font-size:15px'>没跳过去就点这里</a>"
+                + "</body></html>";
     }
 
     private static String boundaryOf(String ctype) {
@@ -219,7 +298,7 @@ public class UploadServer {
     }
 
     /** 从 multipart 里取第一个带文件名的分片存下来 */
-    private String parseAndSave(byte[] body, String boundary) throws Exception {
+    private String parseAndSave(byte[] body, String boundary, boolean auto) throws Exception {
         byte[] sep = ("--" + boundary).getBytes("ISO-8859-1");
         int pos = indexOf(body, sep, 0);
         while (pos >= 0) {
@@ -234,14 +313,14 @@ public class UploadServer {
             if (next < 0) break;
             int end = next;
             if (end - 2 >= start && body[end - 2] == '\r' && body[end - 1] == '\n') end -= 2;
-            String saved = savePart(headText, body, start, end);
+            String saved = savePart(headText, body, start, end, auto);
             if (saved != null) return saved;
             pos = next;
         }
         return null;
     }
 
-    private String savePart(String headText, byte[] body, int start, int end) throws Exception {
+    private String savePart(String headText, byte[] body, int start, int end, boolean auto) throws Exception {
         String lower = headText.toLowerCase(Locale.US);
         String name = null;
         int fi = lower.indexOf("filename=\"");
@@ -273,13 +352,61 @@ public class UploadServer {
         if (base.length() == 0) base = "素材";
 
         String save = System.currentTimeMillis() + "_" + base + ext;
-        File f = new File(dir, save);
+        File target = auto ? qSrcDir : dir;
+        File f = new File(target, save);
         FileOutputStream fo = new FileOutputStream(f);
         fo.write(body, start, end - start);
         fo.flush();
         fo.close();
-        if (listener != null) listener.onUploaded(save);
+        // 自动生成模式不走「手动上传」那套回调，生成完再通知
+        if (!auto && listener != null) listener.onUploaded(save);
         return save;
+    }
+
+    /**
+     * 车机本地算力生成 Q 版：抠主体 → 萌化 → 透明底 PNG 落 my_pets。
+     * 全程不联网、不调云端，只吃本机 CPU。
+     */
+    private String makeQLocal(String srcName) {
+        File src = new File(qSrcDir, srcName);
+        if (!src.isFile()) return null;
+        try {
+            android.graphics.BitmapFactory.Options ob = new android.graphics.BitmapFactory.Options();
+            ob.inJustDecodeBounds = true;
+            android.graphics.BitmapFactory.decodeFile(src.getAbsolutePath(), ob);
+            if (ob.outWidth <= 0 || ob.outHeight <= 0) return null;
+            int sample = 1;
+            while (Math.max(ob.outWidth, ob.outHeight) / sample > 1400) sample *= 2;
+            android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
+            o.inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888;
+            o.inSampleSize = sample;
+            android.graphics.Bitmap bm = android.graphics.BitmapFactory.decodeFile(src.getAbsolutePath(), o);
+            if (bm == null) return null;
+
+            long t0 = System.currentTimeMillis();
+            QPetStudio.Result r = QPetStudio.make(bm);
+            bm.recycle();
+            if (r == null) return null;
+
+            File pets = new File(ctx.getFilesDir(), "my_pets");
+            if (!pets.exists()) pets.mkdirs();
+            String name = "pet_" + System.currentTimeMillis() + "_Q版.png";
+            File dst = new File(pets, name);
+            FileOutputStream fo = new FileOutputStream(dst);
+            try {
+                // 用透明底那张当萌宠，紫底贴纸版只做留档
+                r.cutout.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, fo);
+                fo.flush();
+            } finally {
+                try { fo.close(); } catch (Throwable ignore) { }
+            }
+            Log.i(TAG, "本地生成 " + r.w + "x" + r.h + " 耗时 " + (System.currentTimeMillis() - t0) + "ms -> " + name);
+            try { src.delete(); } catch (Throwable ignore) { }
+            return name;
+        } catch (Throwable e) {
+            Log.w(TAG, "makeQLocal: " + e);
+            return null;
+        }
     }
 
     private static String extOf(String name) {
@@ -296,6 +423,277 @@ public class UploadServer {
     public static boolean isImage(String name) {
         String e = extOf(name);
         return e.equals(".jpg") || e.equals(".jpeg") || e.equals(".png") || e.equals(".webp") || e.equals(".bmp");
+    }
+
+    /**
+     * 手机端调整页：托着一张素材拖动位置 + 缩放，全屏 / 2/3 分屏两档分开存。
+     * 一档都没设过就是铺满居中，跟以前的观感一样。
+     */
+    private String pageFit(String name) {
+        String nm = (name == null) ? "" : name;
+        boolean ok = nm.length() > 0 && nm.indexOf('/') < 0 && nm.indexOf("..") < 0
+                && new File(dir, nm).isFile();
+        if (!ok) return result("没找到这个素材，回车上重新点一次上传", false);
+        boolean vid = isVideo(nm);
+        float[] fu = BgFit.read(ctx, nm, BgFit.M_FULL);
+        float[] tw = BgFit.read(ctx, nm, BgFit.M_TWO3);
+        String init = "{\"full\":[" + fmt(fu[0]) + "," + fmt(fu[1]) + "," + fmt(fu[2]) + "],"
+                + "\"two3\":[" + fmt(tw[0]) + "," + fmt(tw[1]) + "," + fmt(tw[2]) + "]}";
+        StringBuilder h = new StringBuilder(6144);
+        h.append("<!doctype html><html lang='zh'><head><meta charset='utf-8'>")
+                .append("<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no'>")
+                .append("<title>调整画面位置</title><style>")
+                .append("*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}")
+                .append("body{margin:0;background:#f4f2fa;color:#2b2440;padding:14px 14px 20px;")
+                .append("font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif}")
+                .append("h1{font-size:17px;margin:2px 0 3px;text-align:center}")
+                .append(".sub{font-size:12px;color:#8b83a3;text-align:center;margin-bottom:11px}")
+                .append(".file{display:flex;align-items:center;gap:8px;background:#fff;border-radius:11px;")
+                .append("padding:7px 10px;box-shadow:0 1px 4px rgba(60,40,90,.07);margin-bottom:9px}")
+                .append(".fname{font-size:12px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}")
+                .append(".badge{font-size:10px;color:#6b58d0;background:#efe9ff;border-radius:9px;padding:2px 7px}")
+                .append(".tabs{display:flex;gap:8px;margin-bottom:11px}")
+                .append(".tab{flex:1;text-align:center;font-size:13px;padding:9px 0;border-radius:11px;")
+                .append("border:1.5px solid #ded6ff;color:#5c50a8;background:#fff}")
+                .append(".tab.on{background:#7a6bd6;color:#fff;border-color:#7a6bd6;font-weight:700}")
+                .append(".stagebox{display:flex;justify-content:center}")
+                .append(".stage{position:relative;overflow:hidden;border-radius:14px;background:#0f0d16;")
+                .append("border:1.5px solid #d9d1f5;touch-action:none}")
+                .append("#layer{position:absolute;left:0;top:0;will-change:left,top}")
+                .append("#layer img,#layer video{display:block;width:100%;height:100%}")
+                .append(".grid{position:absolute;left:0;top:0;right:0;bottom:0;pointer-events:none;")
+                .append("background-image:linear-gradient(rgba(255,255,255,.13) 1px,transparent 1px),")
+                .append("linear-gradient(90deg,rgba(255,255,255,.13) 1px,transparent 1px);")
+                .append("background-size:33.33% 33.33%}")
+                .append(".crop{position:absolute;left:7px;top:7px;right:7px;bottom:7px;pointer-events:none;")
+                .append("border:1.5px dashed rgba(255,255,255,.45);border-radius:8px}")
+                .append(".tip{font-size:11.5px;color:#8b83a3;text-align:center;margin:9px 0 0}")
+                .append(".row{display:flex;align-items:center;gap:9px;background:#fff;border-radius:11px;")
+                .append("padding:9px 12px;box-shadow:0 1px 4px rgba(60,40,90,.07);margin-top:9px}")
+                .append(".k{font-size:12.5px;color:#4a4166;width:30px}")
+                .append(".v{font-size:12px;color:#7a6bd6;width:44px;text-align:right}")
+                .append("input[type=range]{flex:1;accent-color:#7a6bd6}")
+                .append(".acts{display:flex;gap:10px;margin-top:13px}")
+                .append(".btn{flex:1;text-align:center;font-size:15px;padding:13px 0;border-radius:12px;font-weight:600}")
+                .append(".ghost{background:#fff;color:#5c50a8;border:1.5px solid #ded6ff}")
+                .append(".main{background:#7a6bd6;color:#fff}")
+                .append(".note{font-size:11px;color:#8b83a3;text-align:center;margin-top:9px;line-height:1.6}")
+                .append(".done{display:none;background:#fff;border-radius:12px;padding:16px;margin-top:12px;")
+                .append("text-align:center;font-size:13.5px;color:#3a8f5e}")
+                .append("</style></head><body>")
+                .append("<h1>调整画面位置</h1>")
+                .append("<div class='sub'>横的竖的都能用，把想露的地方拖进框里</div>")
+                .append("<div class='file'><div class='fname'>").append(esc(nm)).append("</div>")
+                .append("<div class='badge'>").append(vid ? "视频" : "图片").append("</div></div>")
+                .append("<div class='tabs'><div class='tab on' data-m='full'>全屏</div>")
+                .append("<div class='tab' data-m='two3'>2/3 分屏</div></div>")
+                .append("<div class='stagebox'><div class='stage' id='stage'>")
+                .append("<div id='layer'></div><div class='grid'></div><div class='crop'></div></div></div>")
+                .append("<div class='tip' id='tip'>").append(vid
+                        ? "底片取视频第一帧，位置调好后车上放的是完整视频"
+                        : "在框里拖动 · 下面滑杆缩放").append("</div>")
+                .append("<div class='row'><div class='k'>缩放</div>")
+                .append("<input id='zoom' type='range' min='100' max='250' value='100'>")
+                .append("<div class='v' id='zm'>100%</div></div>")
+                .append("<div class='acts'><div class='btn ghost' id='reset'>居中</div>")
+                .append("<div class='btn main' id='save'>保存这一档</div></div>")
+                .append("<div class='note'>全屏和 2/3 分屏各存各的，互不影响；1/3 分屏只显示萌宠，不用管</div>")
+                .append("<div class='done' id='done'>已保存 ✓<br>回车上把背景面板关掉，就能看到新位置</div>")
+                .append("<script>")
+                .append("var NAME=").append(jsonStr(nm)).append(",ISVID=").append(vid ? "1" : "0")
+                .append(",INIT=").append(init).append(";")
+                .append("var MODE='full',P={full:INIT.full.slice(),two3:INIT.two3.slice()};")
+                .append("var bw=0,bh=0,vw=0,vh=0;")
+                .append("var stage=document.getElementById('stage'),layer=document.getElementById('layer');")
+                .append("var tabs=document.getElementsByClassName('tab');")
+                .append("function clamp(v,a,b){return v<a?a:(v>b?b:v)}")
+                .append("function sizeStage(){")
+                .append("var ratio=(MODE==='full')?2:(4/3);")
+                .append("var maxW=Math.min(window.innerWidth-52,380),maxH=window.innerHeight*0.44;")
+                .append("var w=maxW,h=w/ratio;")
+                .append("if(h>maxH){h=maxH;w=h*ratio}")
+                .append("vw=Math.round(w);vh=Math.round(h);")
+                .append("stage.style.width=vw+'px';stage.style.height=vh+'px';}")
+                .append("function layout(){")
+                .append("if(!bw||!bh||!vw)return;")
+                .append("var p=P[MODE],s0=Math.max(vw/bw,vh/bh);")
+                .append("var w=bw*s0*p[0],h=bh*s0*p[0];")
+                .append("layer.style.width=w+'px';layer.style.height=h+'px';")
+                .append("layer.style.left=((-(w-vw)*(1+p[1])/2))+'px';")
+                .append("layer.style.top=((-(h-vh)*(1+p[2])/2))+'px';")
+                .append("document.getElementById('zoom').value=Math.round(p[0]*100);")
+                .append("document.getElementById('zm').innerHTML=Math.round(p[0]*100)+'%';}")
+                .append("var drag=null;")
+                .append("stage.addEventListener('pointerdown',function(e){")
+                .append("drag={x:e.clientX,y:e.clientY};")
+                .append("try{stage.setPointerCapture(e.pointerId)}catch(x){}")
+                .append("e.preventDefault()});")
+                .append("stage.addEventListener('pointermove',function(e){")
+                .append("if(!drag)return;")
+                .append("var p=P[MODE],s0=Math.max(vw/bw,vh/bh);")
+                .append("var w=bw*s0*p[0],h=bh*s0*p[0];")
+                .append("var dx=e.clientX-drag.x,dy=e.clientY-drag.y;")
+                .append("drag.x=e.clientX;drag.y=e.clientY;")
+                .append("if(w>vw+0.5)p[1]=clamp(p[1]+2*dx/(w-vw),-1,1);")
+                .append("if(h>vh+0.5)p[2]=clamp(p[2]+2*dy/(h-vh),-1,1);")
+                .append("layout();});")
+                .append("function endDrag(){drag=null}")
+                .append("stage.addEventListener('pointerup',endDrag);")
+                .append("stage.addEventListener('pointercancel',endDrag);")
+                .append("document.getElementById('zoom').addEventListener('input',function(){")
+                .append("P[MODE][0]=this.value/100;layout()});")
+                .append("document.getElementById('reset').addEventListener('click',function(){")
+                .append("P[MODE][0]=1;P[MODE][1]=0;P[MODE][2]=0;layout()});")
+                .append("function post(mode,cb){")
+                .append("var p=P[mode];")
+                .append("var body='name='+encodeURIComponent(NAME)+'&m='+mode")
+                .append("+'&z='+p[0].toFixed(3)+'&x='+p[1].toFixed(3)+'&y='+p[2].toFixed(3);")
+                .append("var xhr=new XMLHttpRequest();")
+                .append("xhr.open('POST','/fit',true);")
+                .append("xhr.setRequestHeader('Content-Type','application/x-www-form-urlencoded');")
+                .append("xhr.onreadystatechange=function(){if(xhr.readyState===4&&cb)cb(xhr.responseText||'')};")
+                .append("xhr.send(body);}")
+                .append("for(var i=0;i<tabs.length;i++){tabs[i].addEventListener('click',function(){")
+                .append("var m=this.getAttribute('data-m');if(m===MODE)return;")
+                .append("post(MODE);MODE=m;")
+                .append("for(var j=0;j<tabs.length;j++)tabs[j].className=(tabs[j]===this)?'tab on':'tab';")
+                .append("sizeStage();layout();});}")
+                .append("document.getElementById('save').addEventListener('click',function(){")
+                .append("post(MODE,function(){document.getElementById('done').style.display='block'})});")
+                .append("var SRC=(ISVID?'/frame?name=':'/media?name=')+encodeURIComponent(NAME);")
+                .append("var im=new Image();")
+                .append("im.onload=function(){bw=im.naturalWidth;bh=im.naturalHeight;layout()};")
+                .append("im.onerror=function(){document.getElementById('tip').innerHTML='底片没读出来，回车上换一张再试'};")
+                .append("im.src=SRC;layer.appendChild(im);")
+                .append("sizeStage();")
+                .append("</script></body></html>");
+        return h.toString();
+    }
+
+    /** 吐素材本体给手机预览用；这里不做 Range，整份发送 */
+    private void serveMedia(Socket s, String name) throws Exception {
+        File f = null;
+        if (name != null && name.length() > 0 && name.indexOf('/') < 0 && name.indexOf("..") < 0) {
+            f = new File(dir, name);
+        }
+        if (f == null || !f.isFile() || f.length() <= 0 || f.length() > 150L * 1024 * 1024) {
+            respond(s, 404, "text/plain; charset=utf-8", "no".getBytes("UTF-8"));
+            return;
+        }
+        String low = name.toLowerCase(Locale.US);
+        String ct = isVideo(name) ? "video/mp4"
+                : low.endsWith(".png") ? "image/png"
+                : low.endsWith(".webp") ? "image/webp"
+                : low.endsWith(".bmp") ? "image/bmp"
+                : "image/jpeg";
+        byte[] buf = new byte[(int) f.length()];
+        java.io.FileInputStream fi = new java.io.FileInputStream(f);
+        int got = 0;
+        while (got < buf.length) {
+            int r = fi.read(buf, got, buf.length - got);
+            if (r < 0) break;
+            got += r;
+        }
+        fi.close();
+        byte[] out = buf;
+        if (got != buf.length) {
+            out = new byte[got];
+            System.arraycopy(buf, 0, out, 0, got);
+        }
+        respond(s, 200, ct, out);
+    }
+
+    /** 素材底片：视频抽一帧、图片缩一下，统一回 JPEG，手机端不用下整段视频 */
+    private void serveFrame(Socket s, String name) throws Exception {
+        File f = null;
+        if (name != null && name.length() > 0 && name.indexOf('/') < 0 && name.indexOf("..") < 0) {
+            f = new File(dir, name);
+        }
+        if (f == null || !f.isFile()) {
+            respond(s, 404, "text/plain; charset=utf-8", "no".getBytes("UTF-8"));
+            return;
+        }
+        android.graphics.Bitmap bm = null;
+        try {
+            if (isVideo(name)) {
+                android.media.MediaMetadataRetriever mr = new android.media.MediaMetadataRetriever();
+                try {
+                    mr.setDataSource(f.getAbsolutePath());
+                    // 跳过开头黑场：取 0.3 秒处的同步帧
+                    bm = mr.getFrameAtTime(300000, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                    if (bm == null) bm = mr.getFrameAtTime(0);
+                } finally {
+                    try { mr.release(); } catch (Throwable ignore) { }
+                }
+            } else {
+                android.graphics.BitmapFactory.Options ob = new android.graphics.BitmapFactory.Options();
+                ob.inJustDecodeBounds = true;
+                android.graphics.BitmapFactory.decodeFile(f.getAbsolutePath(), ob);
+                int sample = 1;
+                while (ob.outWidth > 0 && Math.max(ob.outWidth, ob.outHeight) / sample > 1280) sample *= 2;
+                android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
+                o.inSampleSize = sample;
+                bm = android.graphics.BitmapFactory.decodeFile(f.getAbsolutePath(), o);
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "frame: " + e);
+            bm = null;
+        }
+        if (bm == null) {
+            respond(s, 404, "text/plain; charset=utf-8", "no".getBytes("UTF-8"));
+            return;
+        }
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        bm.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, bo);
+        bm.recycle();
+        respond(s, 200, "image/jpeg", bo.toByteArray());
+    }
+
+    private static String queryOf(String path, String key) {
+        int q = path.indexOf('?');
+        if (q < 0) return null;
+        return formOf(path.substring(q + 1), key);
+    }
+
+    private static String formOf(String s, String key) {
+        if (s == null) return null;
+        String[] kv = s.split("&");
+        for (int i = 0; i < kv.length; i++) {
+            int e = kv[i].indexOf('=');
+            if (e <= 0) continue;
+            if (!kv[i].substring(0, e).equals(key)) continue;
+            String v = kv[i].substring(e + 1);
+            try { return java.net.URLDecoder.decode(v, "UTF-8"); } catch (Throwable ignore) { return v; }
+        }
+        return null;
+    }
+
+    private static float numOf(String v, float def) {
+        if (v == null) return def;
+        try { return Float.parseFloat(v.trim()); } catch (Throwable ignore) { return def; }
+    }
+
+    private static String fmt(float v) {
+        return String.format(Locale.US, "%.3f", v);
+    }
+
+    private static String esc(String s) {
+        if (s == null) return "";
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;");
+    }
+
+    /** 文件名塞进 JS 用：包成双引号字面量，转义引号和反斜杠 */
+    private static String jsonStr(String s) {
+        StringBuilder b = new StringBuilder("\"");
+        if (s != null) {
+            for (int i = 0; i < s.length(); i++) {
+                char ch = s.charAt(i);
+                if (ch == '"' || ch == '\\') b.append('\\').append(ch);
+                else if (ch < 0x20) b.append(' ');
+                else b.append(ch);
+            }
+        }
+        return b.append('"').toString();
     }
 
     private void respond(Socket s, int code, String ctype, byte[] body) throws Exception {
@@ -430,7 +828,70 @@ public class UploadServer {
             + "<p>背景：视频用 mp4（H.264 最稳），图片 jpg / png。<br>"
             + "加萌宠：传<strong>透明底的 PNG</strong>，传完回去换宠面板最后就多一只。<br>"
             + "照片（jpg 等不透明图）只当素材存着，不会变成萌宠。</p></div>"
-            + "<p>传好后在车机上点「关闭」，回到「自定义背景 → 自定义」或换宠面板就能看到。</p>"
+            + "<p>传好后手机上会让你拖一下画面位置，拖完点保存即可。</p>"
+            + "<div id='fitlist'></div>"
+            + "</body></html>";
+
+    /** 上传首页：尾部塞一份「已传素材 → 调位置」清单，旧素材也能改位置 */
+    private String pageMain() {
+        return PAGE.replace("<div id='fitlist'></div>", fitListHtml());
+    }
+
+    private String fitListHtml() {
+        File[] fs = dir.listFiles();
+        if (fs == null || fs.length == 0) return "";
+        java.util.ArrayList<File> list = new java.util.ArrayList<File>();
+        for (int i = 0; i < fs.length; i++) {
+            String nm = fs[i].getName();
+            if (fs[i].isFile() && (isVideo(nm) || isImage(nm))) list.add(fs[i]);
+        }
+        if (list.isEmpty()) return "";
+        java.util.Collections.sort(list, new java.util.Comparator<File>() {
+            @Override public int compare(File a, File b) { return b.getName().compareTo(a.getName()); }
+        });
+        StringBuilder h = new StringBuilder();
+        h.append("<div style=\"background:#fff;border-radius:16px;padding:14px 16px;")
+                .append("box-shadow:0 2px 10px rgba(60,40,90,.08);margin-bottom:14px\">")
+                .append("<div style=\"font-size:14px;font-weight:700;margin-bottom:4px\">已传的素材</div>")
+                .append("<div style=\"font-size:12px;color:#8b83a3;margin-bottom:6px\">点「调位置」可以重新拖一遍</div>");
+        for (int i = 0; i < list.size(); i++) {
+            String nm = list.get(i).getName();
+            String enc;
+            try { enc = java.net.URLEncoder.encode(nm, "UTF-8"); } catch (Throwable t) { enc = nm; }
+            String show = nm;
+            int us = show.indexOf('_');
+            if (us > 0) show = show.substring(us + 1);
+            h.append("<div style=\"display:flex;align-items:center;gap:8px;padding:8px 0;border-top:1px solid #f0edf9\">")
+                    .append("<div style=\"flex:1;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap\">")
+                    .append(esc(show)).append("</div>")
+                    .append("<a href=\"/fit?name=").append(enc).append("\" style=\"font-size:13px;color:#fff;")
+                    .append("background:#7a6bd6;padding:7px 12px;border-radius:9px;text-decoration:none;white-space:nowrap\">")
+                    .append("调位置</a></div>");
+        }
+        h.append("</div>");
+        return h.toString();
+    }
+
+    /** 「拍照自动生成 Q 版」专用页：传普通照片，车机本地算力直接出图 */
+    public static final String PAGE_Q = "<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\">"
+            + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            + "<title>拍照生成 Q 版萌宠</title><style>"
+            + "body{font-family:-apple-system,'PingFang SC',sans-serif;background:#f4f2fa;margin:0;padding:18px;color:#2b2440}"
+            + "h1{font-size:20px;margin:4px 0 6px}"
+            + ".c{background:#fff;border-radius:16px;padding:16px;box-shadow:0 2px 10px rgba(60,40,90,.08);margin-bottom:14px}"
+            + ".tag{display:inline-block;background:#efe9ff;color:#6b58d0;font-size:12px;padding:4px 10px;border-radius:20px}"
+            + "input[type=file]{width:100%;font-size:15px;padding:6px 0}"
+            + "button{margin-top:14px;width:100%;padding:15px;border:0;border-radius:12px;"
+            + "background:#7a6bd6;color:#fff;font-size:17px}"
+            + "p{font-size:13px;color:#6f6885;line-height:1.7;margin:12px 0 0}"
+            + "</style></head><body>"
+            + "<h1>拍照生成 Q 版萌宠</h1><p class=\"tag\">车机本地算力 · 不联网 · 不上传云端</p>"
+            + "<div class=\"c\"><form id=\"qf\" method=\"post\" action=\"/q\" enctype=\"multipart/form-data\">"
+            + "<input type=\"file\" name=\"f\" accept=\"image/*\" required>"
+            + "<button type=\"submit\">生成我的 Q 版</button></form>"
+            + "<p>传一张<strong>正脸、光线清楚</strong>的照片就行：车机本地抠出人物、磨皮、加贴纸边，"
+            + "约 1~2 秒出图，生成好之后「换宠」面板第二行最后一只就是它。</p></div>"
+            + "<p style=\"text-align:center\"><a href=\"/\" style=\"color:#7a6bd6\">我想自己传透明底 PNG</a></p>"
             + "</body></html>";
 
     /** 「加我的萌宠」专用的上传页：只收图片，直接落 my_pets */
