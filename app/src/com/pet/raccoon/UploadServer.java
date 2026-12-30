@@ -8,6 +8,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PushbackInputStream;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
@@ -23,7 +24,8 @@ import java.util.Locale;
 public class UploadServer {
 
     private static final String TAG = "MengCong";
-    private static final byte[] CRLF2 = {'\r', '\n', '\r', '\n'};
+    /** 单次上传上限：改成流式写盘后内存不随文件变大，只防磁盘被写爆 */
+    private static final long MAX_UPLOAD = 400L * 1024L * 1024L;
 
     public interface Listener {
         void onUploaded(String fileName);
@@ -41,6 +43,8 @@ public class UploadServer {
     private final boolean petMode;
     private ServerSocket server;
     private volatile boolean running = false;
+    /** 流式解析的结果提示：QUOTA = 自定义素材已到上限 */
+    private String parseNote = null;
 
     public UploadServer(Context ctx, int port, Listener l) {
         this(ctx, port, l, "custom", false);
@@ -203,20 +207,24 @@ public class UploadServer {
             respond(s, 405, "text/plain; charset=utf-8", "no".getBytes("UTF-8"));
             return;
         }
-        if (contentLength <= 0 || contentLength > 400 * 1024 * 1024) {
+        if (contentLength <= 0 || contentLength > MAX_UPLOAD) {
             respond(s, 200, "text/html; charset=utf-8", result("没选到文件，或者文件太大", false).getBytes("UTF-8"));
             return;
-        }
-        byte[] body = new byte[contentLength];
-        int got = 0;
-        while (got < contentLength) {
-            int r = in.read(body, got, contentLength - got);
-            if (r < 0) break;
-            got += r;
         }
         String boundary = boundaryOf(ctype);
         // 调整页保存：小表单，不是文件
         if (path.startsWith("/fit")) {
+            if (contentLength > 64 * 1024) {
+                respond(s, 200, "application/json; charset=utf-8", "{\"ok\":0}".getBytes("UTF-8"));
+                return;
+            }
+            byte[] body = new byte[contentLength];
+            int got = 0;
+            while (got < contentLength) {
+                int r = in.read(body, got, contentLength - got);
+                if (r < 0) break;
+                got += r;
+            }
             String form = new String(body, 0, got, "UTF-8");
             String nm = formOf(form, "name");
             String m = formOf(form, "m");
@@ -232,7 +240,9 @@ public class UploadServer {
         }
         String saved = null;
         if (boundary != null) {
-            try { saved = parseAndSave(body, boundary, auto); } catch (Throwable e) { Log.w(TAG, "parse: " + e); }
+            // 流式边收边写目标文件：不再 new byte[contentLength] 把整个上传体一次性读进堆
+            try { saved = parseAndSaveStream(in, contentLength, boundary, auto); }
+            catch (Throwable e) { Log.w(TAG, "parse: " + e); }
         }
         // 拍照自动生成：车机本地算力出图，直接落 my_pets，回车上就是一只新萌宠
         if (auto) {
@@ -261,7 +271,11 @@ public class UploadServer {
         }
         String pageHtml;
         if (saved == null) {
-            pageHtml = result(petMode ? "这个文件类型不支持，换 png / jpg / webp" : "这个文件类型不支持，换 mp4 或 jpg/png", false);
+            if ("QUOTA".equals(parseNote)) {
+                pageHtml = result("自定义素材已经满 " + PetView.MAX_CUSTOM + " 个了，先回车上删掉几个再传", false);
+            } else {
+                pageHtml = result(petMode ? "这个文件类型不支持，换 png / jpg / webp" : "这个文件类型不支持，换 mp4 或 jpg/png", false);
+            }
         } else if (!petMode) {
             // 自定义素材：传完直接进调整页，让用户自己把想露的画面拖进框里
             pageHtml = goFit(saved);
@@ -297,70 +311,207 @@ public class UploadServer {
         return b.length() == 0 ? null : b;
     }
 
-    /** 从 multipart 里取第一个带文件名的分片存下来 */
-    private String parseAndSave(byte[] body, String boundary, boolean auto) throws Exception {
-        byte[] sep = ("--" + boundary).getBytes("ISO-8859-1");
-        int pos = indexOf(body, sep, 0);
-        while (pos >= 0) {
-            int p = pos + sep.length;
-            if (p + 1 < body.length && body[p] == '-' && body[p + 1] == '-') break;
-            if (p + 1 < body.length && body[p] == '\r' && body[p + 1] == '\n') p += 2;
-            int he = indexOf(body, CRLF2, p);
-            if (he < 0) break;
-            String headText = new String(body, p, he - p, "UTF-8");
-            int start = he + 4;
-            int next = indexOf(body, sep, start);
-            if (next < 0) break;
-            int end = next;
-            if (end - 2 >= start && body[end - 2] == '\r' && body[end - 1] == '\n') end -= 2;
-            String saved = savePart(headText, body, start, end, auto);
-            if (saved != null) return saved;
-            pos = next;
+    /** 只允许读前 limit 字节，避免把后续字节误当成本请求内容 */
+    private static final class LimitedInputStream extends InputStream {
+        private final InputStream in;
+        private long left;
+        LimitedInputStream(InputStream in, long limit) { this.in = in; this.left = limit; }
+        @Override public int read() throws java.io.IOException {
+            if (left <= 0) return -1;
+            int b = in.read();
+            if (b >= 0) left--;
+            return b;
         }
-        return null;
+        @Override public int read(byte[] b, int off, int len) throws java.io.IOException {
+            if (left <= 0) return -1;
+            if (len > left) len = (int) left;
+            int n = in.read(b, off, len);
+            if (n > 0) left -= n;
+            return n;
+        }
     }
 
-    private String savePart(String headText, byte[] body, int start, int end, boolean auto) throws Exception {
-        String lower = headText.toLowerCase(Locale.US);
-        String name = null;
-        int fi = lower.indexOf("filename=\"");
-        if (fi >= 0) {
-            int s2 = fi + 10;
-            int e2 = headText.indexOf('"', s2);
-            if (e2 > s2) name = headText.substring(s2, e2);
+    /** 读一行（到 \n，去掉 \r）；超过 8KB 截断，只用于 multipart 的边界行与头部 */
+    private static String readLine(InputStream in) throws java.io.IOException {
+        StringBuilder sb = new StringBuilder(64);
+        int c = -1;
+        while ((c = in.read()) >= 0) {
+            if (c == '\n') break;
+            if (c != '\r' && sb.length() < 8192) sb.append((char) c);
         }
-        if (name == null || name.length() == 0) return null;
-        if (end - start <= 0) return null;
+        if (c < 0 && sb.length() == 0) return null;
+        return sb.toString();
+    }
 
-        String ctype = "";
-        int ci = lower.indexOf("content-type:");
-        if (ci >= 0) {
-            int e3 = lower.indexOf("\r\n", ci);
-            ctype = headText.substring(ci + 13, e3 < 0 ? headText.length() : e3).trim().toLowerCase(Locale.US);
+    /** 吞掉剩余请求体（末尾边界或放弃的请求），不占内存 */
+    private static void drain(InputStream in) {
+        try {
+            byte[] buf = new byte[8192];
+            while (in.read(buf) >= 0) { /* discard */ }
+        } catch (Throwable ignore) { }
+    }
+
+    private static boolean seekFirstBoundary(InputStream in, String boundary) throws java.io.IOException {
+        String want = "--" + boundary;
+        for (int i = 0; i < 64; i++) {
+            String line = readLine(in);
+            if (line == null) return false;
+            if (line.equals(want)) return true;
+            if (line.equals(want + "--")) return false;
         }
-        String ext = extOf(name);
-        boolean video = isVideo(ext) || (!isImage(ext) && ctype.startsWith("video/"));
-        boolean image = isImage(ext) || (!isVideo(ext) && ctype.startsWith("image/"));
-        if (!isVideo(ext) && !isImage(ext)) ext = image ? ".jpg" : (video ? ".mp4" : "");
-        if (ext.length() == 0) return null;
+        return false;
+    }
 
-        String base = name;
-        int dot = base.lastIndexOf('.');
-        if (dot > 0) base = base.substring(0, dot);
-        base = base.replaceAll("[\\\\/:*?\"<>|\\s]+", "_");
-        if (base.length() > 24) base = base.substring(0, 24);
-        if (base.length() == 0) base = "素材";
+    /** pattern 之后：\r\n 表示还有下一个分片；-- 表示结束 */
+    private static boolean nextPartOrEnd(PushbackInputStream pin) throws java.io.IOException {
+        int c1 = pin.read();
+        if (c1 < 0) return false;
+        if (c1 == '-') { pin.read(); drain(pin); return false; }
+        if (c1 == '\r') {
+            int c2 = pin.read();
+            if (c2 == '\n') return true;
+        }
+        return false;
+    }
 
-        String save = System.currentTimeMillis() + "_" + base + ext;
-        File target = auto ? qSrcDir : dir;
-        File f = new File(target, save);
-        FileOutputStream fo = new FileOutputStream(f);
-        fo.write(body, start, end - start);
-        fo.flush();
-        fo.close();
-        // 自动生成模式不走「手动上传」那套回调，生成完再通知
-        if (!auto && listener != null) listener.onUploaded(save);
-        return save;
+    private static int indexOfIn(byte[] data, byte[] pat, int len) {
+        int max = len - pat.length;
+        byte first = pat[0];
+        for (int i = 0; i <= max; i++) {
+            if (data[i] != first) continue;
+            int j = 1;
+            while (j < pat.length && data[i + j] == pat[j]) j++;
+            if (j == pat.length) return i;
+        }
+        return -1;
+    }
+
+    /**
+     * 把当前分片内容拷进 out（out 为 null 时只丢弃），直到碰到 \r\n--boundary。
+     * 只保留 pattern 长度级别的尾巴做跨块匹配，无论文件多大内存都恒定。
+     */
+    private static boolean copyUntilBoundary(PushbackInputStream pin, byte[] pat, OutputStream out) throws java.io.IOException {
+        byte[] work = new byte[64 * 1024 + pat.length];
+        byte[] tail = new byte[pat.length];
+        int tailLen = 0;
+        while (true) {
+            if (tailLen > 0) System.arraycopy(tail, 0, work, 0, tailLen);
+            int n = pin.read(work, tailLen, 64 * 1024);
+            if (n < 0) {
+                if (out != null && tailLen > 0) out.write(tail, 0, tailLen);
+                return false;
+            }
+            int total = tailLen + n;
+            int found = indexOfIn(work, pat, total);
+            if (found >= 0) {
+                if (out != null && found > 0) out.write(work, 0, found);
+                int after = found + pat.length;
+                int rest = total - after;
+                if (rest > 0) pin.unread(work, after, rest);
+                return true;
+            }
+            int keep = Math.min(pat.length - 1, total);
+            int emit = total - keep;
+            if (out != null && emit > 0) out.write(work, 0, emit);
+            if (keep > 0) System.arraycopy(work, emit, tail, 0, keep);
+            tailLen = keep;
+        }
+    }
+
+    private int countCustom() {
+        try {
+            File[] fs = dir.listFiles();
+            if (fs == null) return 0;
+            int c = 0;
+            for (int i = 0; i < fs.length; i++) {
+                if (fs[i].isFile() && (isVideo(fs[i].getName()) || isImage(fs[i].getName()))) c++;
+            }
+            return c;
+        } catch (Throwable e) {
+            return 0;
+        }
+    }
+
+    /**
+     * 流式 multipart 解析：从请求流里读第一个带文件名的分片，边读边写目标文件。
+     * 以前是先把整个请求体读成 byte[contentLength]，手机传大视频会把堆直接撑爆。
+     */
+    private String parseAndSaveStream(InputStream rawIn, int contentLength, String boundary, boolean auto) throws Exception {
+        parseNote = null;
+        byte[] pat = ("\r\n--" + boundary).getBytes("ISO-8859-1");
+        PushbackInputStream pin = new PushbackInputStream(new LimitedInputStream(rawIn, contentLength), 128 * 1024);
+        if (!seekFirstBoundary(pin, boundary)) return null;
+        while (true) {
+            // 读分片头，直到空行
+            StringBuilder hd = new StringBuilder();
+            String line;
+            while ((line = readLine(pin)) != null && line.length() > 0) {
+                if (hd.length() < 8192) hd.append(line).append("\r\n");
+            }
+            if (line == null) { drain(pin); return null; }
+            String headText = hd.toString();
+            String lower = headText.toLowerCase(Locale.US);
+            String name = null;
+            int fi = lower.indexOf("filename=\"");
+            if (fi >= 0) {
+                int s2 = fi + 10;
+                int e2 = headText.indexOf('"', s2);
+                if (e2 > s2) name = headText.substring(s2, e2);
+            }
+            // 没文件名的普通字段：跳过内容，继续找下一个分片
+            if (name == null || name.length() == 0) {
+                if (!copyUntilBoundary(pin, pat, null)) { drain(pin); return null; }
+                if (!nextPartOrEnd(pin)) return null;
+                continue;
+            }
+            String ctype2 = "";
+            int ci = lower.indexOf("content-type:");
+            if (ci >= 0) {
+                int e3 = lower.indexOf("\r\n", ci);
+                ctype2 = headText.substring(ci + 13, e3 < 0 ? headText.length() : e3).trim().toLowerCase(Locale.US);
+            }
+            String ext = extOf(name);
+            boolean video = isVideo(ext) || (!isImage(ext) && ctype2.startsWith("video/"));
+            boolean image = isImage(ext) || (!isVideo(ext) && ctype2.startsWith("image/"));
+            if (!isVideo(ext) && !isImage(ext)) ext = image ? ".jpg" : (video ? ".mp4" : "");
+            if (ext.length() == 0) {
+                if (!copyUntilBoundary(pin, pat, null)) { drain(pin); return null; }
+                if (!nextPartOrEnd(pin)) return null;
+                continue;
+            }
+            // 自定义素材数量封顶：PetView 的卡片槽位固定 24 个（含「＋」），超了会数组越界
+            if (!auto && !petMode && countCustom() >= PetView.MAX_CUSTOM) {
+                parseNote = "QUOTA";
+                copyUntilBoundary(pin, pat, null);
+                drain(pin);
+                return null;
+            }
+            String base = name;
+            int dot = base.lastIndexOf('.');
+            if (dot > 0) base = base.substring(0, dot);
+            base = base.replaceAll("[\\\\/:*?\"<>|\\s]+", "_");
+            if (base.length() > 24) base = base.substring(0, 24);
+            if (base.length() == 0) base = "素材";
+
+            String save = System.currentTimeMillis() + "_" + base + ext;
+            File target = auto ? qSrcDir : dir;
+            File f = new File(target, save);
+            FileOutputStream fo = null;
+            boolean matched = false;
+            try {
+                fo = new FileOutputStream(f);
+                matched = copyUntilBoundary(pin, pat, fo);
+                fo.flush();
+            } finally {
+                try { if (fo != null) fo.close(); } catch (Throwable ignore) { }
+                if (!matched) { try { f.delete(); } catch (Throwable ignore) { } }
+            }
+            if (!matched) { drain(pin); return null; }
+            drain(pin);   // 把末尾边界等读干净，再回响应
+            // 自动生成模式不走「手动上传」那套回调，生成完再通知
+            if (!auto && listener != null) listener.onUploaded(save);
+            return save;
+        }
     }
 
     /**

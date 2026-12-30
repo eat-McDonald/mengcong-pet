@@ -31,6 +31,8 @@ public final class Weather {
     /** 自动定位到的城市名（走 IP 定位，不用定位权限） */
     public static volatile String city = "";
     private static volatile long cityAt = 0L;
+    private static volatile long cityNextAt = 0L;   // 定位失败后的退避截止时间
+    private static volatile int cityFail = 0;
     private static volatile int prevKind = NONE;
     private static volatile long prevUntil = 0L;
     public static volatile long gotAt = 0L;
@@ -60,9 +62,18 @@ public final class Weather {
             public void run() {
                 while (running) {
                     long now = System.currentTimeMillis();
-                    if (city == null || city.length() == 0
-                            || System.currentTimeMillis() - cityAt > 6 * 3600 * 1000L) {
-                        resolveCity();
+                    if (now - cityAt > 6 * 3600 * 1000L && now >= cityNextAt) {
+                        if (resolveCity()) {
+                            cityFail = 0;
+                            cityNextAt = 0L;
+                            nextAt = 0L;          // 坐标变了，马上去取新地方的天气
+                        } else {
+                            // 失败退避：2 / 4 / 8 / 16 / 32 分钟，封顶 30 分钟（以前不管失败每 5 秒重试一次）
+                            cityFail++;
+                            long wait = 2 * 60 * 1000L * (1L << Math.min(cityFail - 1, 4));
+                            if (wait > 30 * 60 * 1000L) wait = 30 * 60 * 1000L;
+                            cityNextAt = System.currentTimeMillis() + wait;
+                        }
                     }
                     if (now >= nextAt) {
                         boolean ok = fetch();
@@ -84,6 +95,8 @@ public final class Weather {
     public static void refresh() {
         nextAt = 0L;
         cityAt = 0L;
+        cityNextAt = 0L;
+        cityFail = 0;
     }
 
     /** 当前城市名，取不到就空字符串 */
@@ -110,15 +123,29 @@ public final class Weather {
         return previewing() ? 0.78f : intensity;
     }
 
-    /** 用出口 IP 反查城市和经纬度（不需要定位权限）；失败就保持中山 */
+    /**
+     * 用出口 IP 反查城市和经纬度（不需要定位权限）；失败就保持中山。
+     * 以前只用 http://ip-api.com，targetSdk 34 默认禁明文，请求永远被拒，城市名一直取不到。
+     * 现在优先 https 接口（ipwho.is / ipinfo.io），最后才用 http 的 ip-api.com 兜底
+     * （res/xml/network_security_config.xml 只对这一个域放行明文）。
+     */
     private static boolean resolveCity() {
+        if (tryCity("https://ipwho.is/?lang=zh-CN", 1)) return true;
+        if (tryCity("https://ipinfo.io/json", 2)) return true;
+        if (tryCity("http://ip-api.com/json/?lang=zh-CN&fields=status,city,lat,lon", 3)) return true;
+        lastErr = "city failed";
+        return false;
+    }
+
+    /** mode：1=ipwho.is 2=ipinfo.io 3=ip-api.com；成功后写回 prefs（wx_lat / wx_lon / wx_city） */
+    private static boolean tryCity(String url, int mode) {
         HttpURLConnection c = null;
         try {
-            c = (HttpURLConnection) new URL(
-                    "http://ip-api.com/json/?lang=zh-CN&fields=status,city,lat,lon").openConnection();
+            c = (HttpURLConnection) new URL(url).openConnection();
             c.setConnectTimeout(6000);
             c.setReadTimeout(6000);
             c.setRequestProperty("User-Agent", "MengCong/3.0.6");
+            c.setRequestProperty("Accept", "application/json");
             if (c.getResponseCode() != 200) return false;
             StringBuilder sb = new StringBuilder();
             BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"));
@@ -126,10 +153,28 @@ public final class Weather {
             while ((line = br.readLine()) != null) sb.append(line);
             br.close();
             JSONObject o = new JSONObject(sb.toString());
-            if (!"success".equals(o.optString("status"))) return false;
-            double la = o.optDouble("lat", 0d), lo = o.optDouble("lon", 0d);
+            String cn;
+            double la, lo;
+            if (mode == 1) {
+                if (!o.optBoolean("success", false)) return false;
+                cn = o.optString("city", "");
+                la = o.optDouble("latitude", 0d);
+                lo = o.optDouble("longitude", 0d);
+            } else if (mode == 2) {
+                cn = o.optString("city", "");
+                String loc = o.optString("loc", "");
+                int comma = loc.indexOf(',');
+                if (comma <= 0) return false;
+                la = Double.parseDouble(loc.substring(0, comma).trim());
+                lo = Double.parseDouble(loc.substring(comma + 1).trim());
+            } else {
+                if (!"success".equals(o.optString("status"))) return false;
+                cn = o.optString("city", "");
+                la = o.optDouble("lat", 0d);
+                lo = o.optDouble("lon", 0d);
+            }
             if (la == 0d && lo == 0d) return false;
-            city = o.optString("city", "");
+            city = cn;
             if (sp != null) {
                 sp.edit().putFloat("wx_lat", (float) la).putFloat("wx_lon", (float) lo)
                         .putString("wx_city", city).apply();

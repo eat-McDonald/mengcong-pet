@@ -605,6 +605,10 @@ public class MainActivity extends Activity implements PetView.BgHost {
         Collections.sort(list, new Comparator<File>() {
             @Override public int compare(File a, File b) { return a.getName().compareTo(b.getName()); }
         });
+        // 只保留最新的 MAX_CUSTOM 个：PetView 的卡片槽位固定，历史多出来的既画不下也会数组越界
+        if (list.size() > PetView.MAX_CUSTOM) {
+            list = new ArrayList<File>(list.subList(list.size() - PetView.MAX_CUSTOM, list.size()));
+        }
         int n = list.size();
         custFiles = new String[n];
         custNames = new String[n];
@@ -879,9 +883,14 @@ public class MainActivity extends Activity implements PetView.BgHost {
 
         // 只留一个入口：扫码传现成 PNG（「拍照自动生成 Q 版」用不上，已去掉，不再出第二个码）
         {
-            android.util.DisplayMetrics dm3 = getResources().getDisplayMetrics();
-            int fitW = dm3.widthPixels - dp(26) * 2 - dp(40);
-            int fitH = dm3.heightPixels - dp(300);
+            // 按当前窗口尺寸算，不能拿整块屏幕的 DisplayMetrics：
+            // 分屏 / 自由窗口下窗口比屏小，按整屏算会把卡片和二维码挤出可视区
+            int winW = (root != null && root.getWidth() > 0)
+                    ? root.getWidth() : getResources().getDisplayMetrics().widthPixels;
+            int winH = (root != null && root.getHeight() > 0)
+                    ? root.getHeight() : getResources().getDisplayMetrics().heightPixels;
+            int fitW = Math.max(dp(120), winW - dp(26) * 2 - dp(40));
+            int fitH = Math.max(dp(140), winH - dp(290));
             int qsBg = Math.min(forPet ? dp(380) : dp(300), Math.max(dp(180), Math.min(fitW, fitH)));
             ImageView qr = new ImageView(this);
             Bitmap qb = QrUtil.make(url, qsBg);

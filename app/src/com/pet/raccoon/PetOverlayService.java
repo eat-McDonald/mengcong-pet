@@ -30,6 +30,7 @@ public class PetOverlayService extends Service {
     private PetView overlay;
     private WindowManager.LayoutParams lp;
     private int showTries = 0;
+    private long lastAutoHidePush = 0L;  // autoHide 续期节流：心跳活着就每分钟续一次
     private long walkSaveAt = 0L;
     private float pendingDx = 0f;        // 走动位移合批：攒到 2px 或 50ms 再更新窗口
     private long lastPosPush = 0L;
@@ -46,6 +47,7 @@ public class PetOverlayService extends Service {
                 long t = SystemClock.uptimeMillis();
                 boolean alive = overlay != null && lp != null;
                 boolean viewOk = t - PetView.overlayFrameAt < 2500L;
+                if (alive && viewOk) keepAlive(t);
                 if (alive && PetView.walkOn && !viewOk) {
                     if (t >= fbNextAt) {
                         if (fbWalking == 0) {
@@ -81,6 +83,14 @@ public class PetOverlayService extends Service {
         }
     };
 
+    /** 宠物还在正常画（心跳有效）就续 autoHide：散步/发呆挂着都不至于满 1 小时凭空消失 */
+    private void keepAlive(long t) {
+        if (t - lastAutoHidePush < 60000L) return;
+        lastAutoHidePush = t;
+        handler.removeCallbacks(autoHide);
+        handler.postDelayed(autoHide, 60 * 60 * 1000L);
+    }
+
     @Override public IBinder onBind(Intent intent) { return null; }
 
     @Override
@@ -97,9 +107,11 @@ public class PetOverlayService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (ACTION_WARM.equals(act)) {
-            // 只是先活着，什么都不画；等退后台再 SHOW
-            return START_STICKY;
+        if (ACTION_WARM.equals(act) || act == null) {
+            // 只是先活着，什么都不画；等退后台再 SHOW。
+            // 系统按 START_STICKY 重启服务时 intent 为 null，也走这里：
+            // 以前 null 直接落到 show()，关了「退后台悬浮」也会自己冒出来
+            return START_NOT_STICKY;
         }
         show();
         return START_STICKY;
@@ -167,6 +179,7 @@ public class PetOverlayService extends Service {
         try {
             wm.addView(v, lp);
             overlay = v;
+            showTries = 0;                      // 成功挂上就清零，不然之前失败两次后这边再也拿不到重试机会
             PetView.overlayFrameAt = 0L;
             fbWalking = 0;
             fbNextAt = 0L;
@@ -175,6 +188,7 @@ public class PetOverlayService extends Service {
             walkHandler.postDelayed(walkWatch, 900L);
             handler.removeCallbacks(autoHide);
             handler.postDelayed(autoHide, 60 * 60 * 1000L);
+            lastAutoHidePush = SystemClock.uptimeMillis();
         } catch (Throwable e) {
             overlay = null;
             // 权限刚被收回时第一次 addView 常会失败，隔一下再试一次（最多两次，避免无限重试）
@@ -223,7 +237,10 @@ public class PetOverlayService extends Service {
     private boolean walkBy(float dx) {
         if (overlay == null || lp == null) return true;
         pendingDx += dx;
-        int minX = dp(96);                                    // 左侧 dock 竖条，禁止踏入
+        // 散步时左侧 dock 竖条不踏入（拖拽不受此限，允许用户把萌宠放在任意位置）。
+        // 但如果用户本来就把它拖到了 dock 区域里（lp.x < minX），不能一开走就把它瞬移到 96dp，
+        // 这时把下限收到当前位置：原地掉头，只往右走。
+        int minX = Math.min(dp(96), Math.max(0, lp.x));       // 左侧 dock 竖条，禁止踏入
         int maxX = Math.max(minX, screenW - lp.width);
         int nx = Math.round(lp.x + pendingDx);
         boolean hit = nx < minX || nx > maxX;
