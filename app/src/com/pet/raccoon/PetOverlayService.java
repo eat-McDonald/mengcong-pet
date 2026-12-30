@@ -10,8 +10,10 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.WindowManager;
+import java.util.Random;
 
 /** 桌面悬浮：App 退到后台时把萌宠单独挂到桌面上，可按住拖动，位置会记住 */
 public class PetOverlayService extends Service {
@@ -28,7 +30,49 @@ public class PetOverlayService extends Service {
     private PetView overlay;
     private WindowManager.LayoutParams lp;
     private int showTries = 0;
+    private long walkSaveAt = 0L;
+    private float pendingDx = 0f;        // 走动位移合批：攒到 2px 或 50ms 再更新窗口
+    private long lastPosPush = 0L;
     private int screenW = 0, screenH = 0;
+    // 兜底散步：PetView 那边如果卡住不再画（心跳停了），由服务自己挪窗口，保证还会动
+    private final Handler walkHandler = new Handler(Looper.getMainLooper());
+    private final Random walkRnd = new Random();
+    private int fbDir = 1;
+    private int fbWalking = 0;          // 0 发呆 / 1 走
+    private long fbNextAt = 0L;
+    private final Runnable walkWatch = new Runnable() {
+        @Override public void run() {
+            try {
+                long t = SystemClock.uptimeMillis();
+                boolean alive = overlay != null && lp != null;
+                boolean viewOk = t - PetView.overlayFrameAt < 2500L;
+                if (alive && PetView.walkOn && !viewOk) {
+                    if (t >= fbNextAt) {
+                        if (fbWalking == 0) {
+                            fbWalking = 1;
+                            fbNextAt = t + 2200L;
+                            if (walkRnd.nextInt(100) < 22) fbDir = -fbDir;
+                        } else {
+                            fbWalking = 0;
+                            fbNextAt = t + 1800L + walkRnd.nextInt(2400);
+                        }
+                    }
+                    if (fbWalking == 1) {
+                        float dps = PetView.walkSpeed == 0 ? 60f : (PetView.walkSpeed == 1 ? 94f : 130f);
+                        float step = dps * getResources().getDisplayMetrics().density * 0.06f;
+                        if (!walkBy(step * fbDir)) {
+                            fbDir = -fbDir;
+                            fbWalking = 0;
+                            fbNextAt = t + 1500L;
+                        }
+                    }
+                }
+            } catch (Throwable ignore) {
+            }
+            walkHandler.removeCallbacks(this);
+            if (overlay != null) walkHandler.postDelayed(this, 60L);
+        }
+    };
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable autoHide = new Runnable() {
         @Override public void run() {
@@ -77,19 +121,24 @@ public class PetOverlayService extends Service {
         }
         screenW = sz.x > 0 ? sz.x : getResources().getDisplayMetrics().widthPixels;
         screenH = sz.y > 0 ? sz.y : getResources().getDisplayMetrics().heightPixels;
+        pendingDx = 0f;
+        lastPosPush = 0L;
 
         // 宠物盒子：高度取屏幕 26%，宽度按立绘比例，多留一点空间给跳跃和摇摆
         // 比例可在菜单「设置 → 悬浮大小」里调（60%~150%）
         float fk = Math.max(0.5f, Math.min(1.7f, PetView.floatPct / 100f));
         int petH = Math.round(screenH * 0.26f * fk);
         int petW = Math.round(petH * 0.679f);
-        int boxW = Math.round(petW * 1.18f);
-        int boxH = Math.round(petH * 1.14f);
+        int boxW = Math.round(petW * 1.06f);
+        int boxH = Math.round(petH * 1.18f);   // 1.10 → 1.18：上面多留一截，跳跃/被拎起来时头才不会被窗口顶边裁掉
 
         PetView v = new PetView(this);
         v.setOverlayMode(true);
         v.setDragListener(new PetView.DragListener() {
             @Override public void onDrag(float dx, float dy) { moveBy(dx, dy); }
+        });
+        v.setWalkListener(new PetView.WalkListener() {
+            @Override public boolean onWalkBy(float dx) { return walkBy(dx); }
         });
 
         lp = new WindowManager.LayoutParams(
@@ -107,11 +156,23 @@ public class PetOverlayService extends Service {
         SharedPreferences sp = getSharedPreferences(PREF, Context.MODE_PRIVATE);
         lp.x = sp.getInt(KEY_X, Math.round(screenW * 0.20f));
         lp.y = sp.getInt(KEY_Y, Math.round(screenH * 0.88f) - boxH);
+        // 盒子从 1.10 加高到 1.18，存的 y 是旧盒子的顶端：一次性往上让出这截，萌宠在屏幕上的位置才不变
+        if (sp.getInt("ov_box_ver", 0) < 2) {
+            int d = Math.round((boxH - Math.round(petH * 1.10f)) * 0.97f);
+            lp.y = Math.max(0, lp.y - d);
+            sp.edit().putInt("ov_box_ver", 2).putInt(KEY_Y, lp.y).apply();
+        }
         clampPos();
 
         try {
             wm.addView(v, lp);
             overlay = v;
+            PetView.overlayFrameAt = 0L;
+            fbWalking = 0;
+            fbNextAt = 0L;
+            fbDir = 1;
+            walkHandler.removeCallbacks(walkWatch);
+            walkHandler.postDelayed(walkWatch, 900L);
             handler.removeCallbacks(autoHide);
             handler.postDelayed(autoHide, 60 * 60 * 1000L);
         } catch (Throwable e) {
@@ -143,6 +204,7 @@ public class PetOverlayService extends Service {
         lp.x = Math.round(lp.x + dx);
         lp.y = Math.round(lp.y + dy);
         clampPos();
+        pendingDx = 0f;                      // 拖动为即时操作：清空走动合批缓存
         try {
             wm.updateViewLayout(overlay, lp);
         } catch (Throwable ignore) {
@@ -153,8 +215,43 @@ public class PetOverlayService extends Service {
         handler.postDelayed(autoHide, 60 * 60 * 1000L);
     }
 
+    /**
+     * 悬浮萌宠自己散步：只平移窗口，不动窗口大小。
+     * 左边永远留出 dock 的宽度不给进，右边到「屏宽 - 窗口宽」为止；
+     * 撞到任何一边都返回 false，PetView 收到就掉头。
+     */
+    private boolean walkBy(float dx) {
+        if (overlay == null || lp == null) return true;
+        pendingDx += dx;
+        int minX = dp(96);                                    // 左侧 dock 竖条，禁止踏入
+        int maxX = Math.max(minX, screenW - lp.width);
+        int nx = Math.round(lp.x + pendingDx);
+        boolean hit = nx < minX || nx > maxX;
+        if (nx < minX) nx = minX;
+        if (nx > maxX) nx = maxX;
+        long t = SystemClock.uptimeMillis();
+        // 每 2px 或 50ms 合并一次位置更新，避免逐帧 alter 悬浮窗
+        boolean due = Math.abs(pendingDx) >= 2f || t - lastPosPush >= 50L;
+        if (hit || due) {
+            lp.x = nx;
+            pendingDx = 0f;
+            lastPosPush = t;
+            try {
+                wm.updateViewLayout(overlay, lp);
+            } catch (Throwable ignore) {
+            }
+            if (t - walkSaveAt > 2000L) {                     // 走动中每 2 秒记一次位置，别每帧写盘
+                walkSaveAt = t;
+                getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
+                        .putInt(KEY_X, lp.x).putInt(KEY_Y, lp.y).apply();
+            }
+        }
+        return !hit;
+    }
+
     private void hide() {
         handler.removeCallbacks(autoHide);
+        walkHandler.removeCallbacks(walkWatch);
         if (overlay == null) return;
         try {
             wm.removeView(overlay);
