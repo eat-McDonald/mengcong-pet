@@ -808,7 +808,7 @@ public class MainActivity extends Activity implements PetView.BgHost {
                                     closeUploadPanel();
                                     toast(r == 1
                                             ? "加好了：进「换宠」面板第二行最后一只就是它"
-                                            : "加进去了，但照片没有透明底，会带一块方底；想让它是 Q 版萌宠，扫右边那个自动生成的码");
+                                            : "加进去了，但照片没有透明底，会带一块方底；换成透明底 PNG 更干净");
                                 } else if (r == 3) {
                                     toast("换宠面板已经有 6 只了，先删一只（文件管理 my_pets 目录）再传");
                                 } else {
@@ -845,9 +845,7 @@ public class MainActivity extends Activity implements PetView.BgHost {
 
         FrameLayout scrim = new FrameLayout(this);
         scrim.setBackgroundColor(0xF2100E16);
-        scrim.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { closeUploadPanel(); }
-        });
+        // 点空白不再关闭面板：只是吃掉这一下，退出只认右上角「×」和下方「关闭」
         scrim.setClickable(true);
 
         LinearLayout card = new LinearLayout(this);
@@ -869,7 +867,7 @@ public class MainActivity extends Activity implements PetView.BgHost {
         card.addView(t1);
 
         TextView t2 = new TextView(this);
-        t2.setText(forPet ? "左边传现成透明底图，右边传普通照片、车机本地算" : "手机连同一个 Wi-Fi，扫下面的码");
+        t2.setText(forPet ? "手机连同一个 Wi-Fi，扫下面的码传透明底 PNG" : "手机连同一个 Wi-Fi，扫下面的码");
         t2.setTextSize(14);
         t2.setTextColor(0xFF6F6885);
         t2.setGravity(Gravity.CENTER);
@@ -879,28 +877,12 @@ public class MainActivity extends Activity implements PetView.BgHost {
         lp2.bottomMargin = dp(18);
         card.addView(t2, lp2);
 
-        String urlQ = url + "q";
-        if (forPet) {
-            // 两个入口：①自己传现成的透明底 PNG ②传普通照片、车机本地算力自动生成 Q 版
-            int qs = dp(300);
-            LinearLayout qrow = new LinearLayout(this);
-            qrow.setOrientation(LinearLayout.HORIZONTAL);
-            qrow.setGravity(Gravity.CENTER_HORIZONTAL);
-            qrow.addView(qrBox("① 自己传 PNG", url, "传现成的透明底图，1:1 使用", qs));
-            qrow.addView(qrBox("② 拍照自动生成", urlQ, "车机本地算力，离线出图", qs));
-            card.addView(qrow);
-
-            TextView t3 = new TextView(this);
-            t3.setText("① " + url + "\n② " + urlQ);
-            t3.setTextSize(13);
-            t3.setTextColor(0xFF3B3363);
-            t3.setGravity(Gravity.CENTER);
-            LinearLayout.LayoutParams lp4 = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            lp4.topMargin = dp(14);
-            card.addView(t3, lp4);
-        } else {
-            int qsBg = dp(300);
+        // 只留一个入口：扫码传现成 PNG（「拍照自动生成 Q 版」用不上，已去掉，不再出第二个码）
+        {
+            android.util.DisplayMetrics dm3 = getResources().getDisplayMetrics();
+            int fitW = dm3.widthPixels - dp(26) * 2 - dp(40);
+            int fitH = dm3.heightPixels - dp(300);
+            int qsBg = Math.min(forPet ? dp(380) : dp(300), Math.max(dp(180), Math.min(fitW, fitH)));
             ImageView qr = new ImageView(this);
             Bitmap qb = QrUtil.make(url, qsBg);
             if (qb != null) {
@@ -957,10 +939,33 @@ public class MainActivity extends Activity implements PetView.BgHost {
         });
         card.addView(close);
 
+        // 卡片 + 右上角「×」：包一层 FrameLayout，叉号压在卡片右上角，点它才关闭
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.addView(card, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+
+        TextView xClose = new TextView(this);
+        xClose.setText("×");
+        xClose.setTextSize(24);
+        xClose.setTextColor(0xFF2B2440);
+        xClose.setGravity(Gravity.CENTER);
+        GradientDrawable xd = new GradientDrawable();
+        xd.setColor(0x142B2440);
+        xd.setCornerRadius(dp(14));
+        xClose.setBackground(xd);
+        xClose.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { closeUploadPanel(); }
+        });
+        FrameLayout.LayoutParams xlp = new FrameLayout.LayoutParams(dp(48), dp(48));
+        xlp.gravity = Gravity.TOP | Gravity.END;
+        xlp.topMargin = dp(10);
+        xlp.rightMargin = dp(10);
+        wrap.addView(xClose, xlp);
+
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
         lp.gravity = Gravity.CENTER;
-        scrim.addView(card, lp);
+        scrim.addView(wrap, lp);
         root.addView(scrim, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         uploadPanel = scrim;
