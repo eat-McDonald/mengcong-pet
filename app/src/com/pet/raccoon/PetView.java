@@ -1,5 +1,6 @@
 package com.xpeng.mengcong;
 
+import android.app.Activity;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -22,6 +23,7 @@ import android.provider.Settings;
 import android.util.Log;
 import android.view.MotionEvent;
 import android.view.View;
+import android.widget.Toast;
 
 import java.io.File;
 import java.text.SimpleDateFormat;
@@ -87,6 +89,14 @@ public class PetView extends View {
     /* 左下角换宠按钮 + 选择面板 */
     private boolean pickerOpen = false;
     private float btnCx, btnCy, btnR;
+    // 萌宠页三行各自左右滑动：卡片不因数量变多而缩小，放不下就滑
+    private final float[] pickerScrollX = new float[3];
+    private final float[] pickerScrollMax = new float[3];
+    private final float[] pickerRowTop = new float[3];
+    private final float[] pickerRowBottom = new float[3];
+    private int pickerDragRow = -1;
+    private float pickerDragX = 0f, pickerDragY = 0f, pickerDragStartScroll = 0f;
+    private boolean pickerDragging = false;
 
     /* 横版时间/日期可调参数：长按左上角打开调节面板，存 prefs 持久化 */
     private float pSize = 0.2000f, pMargin = 0.0176f, pBase = 0.240f, pGap = 0.093f, pDateK = 0.414f;
@@ -233,6 +243,14 @@ public class PetView extends View {
         floatPct = prefs.getFloat("set_float_pct", floatPct);
         walkOn = prefs.getBoolean("set_walk_on", walkOn);
         walkSpeed = prefs.getInt("set_walk_speed", walkSpeed);
+        int lbS = prefs.getInt("set_lb_style", lbStyle);
+        if (lbS == 0) {                       // 旧版本用 0 表示关闭，迁移成「开关关 + 记住霓虹」
+            lbOn = false;
+            lbStyle = 1;
+        } else {
+            lbStyle = Math.max(1, Math.min(4, lbS));
+            lbOn = prefs.getBoolean("set_lb_on", lbOn);
+        }
         reloadMyPets();
         petIdx = prefs.getInt("idx", 0);
         if (!petValid(petIdx)) petIdx = 0;
@@ -272,6 +290,13 @@ public class PetView extends View {
         invalidate();
     }
 
+    /** 窗口被挡到后台再回来：之前已经停止排帧，这里重新把动画叫醒 */
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (visibility == VISIBLE) invalidate();
+    }
+
     @Override
     protected void onDetachedFromWindow() {
         try {
@@ -280,6 +305,9 @@ public class PetView extends View {
                 screenReceiver = null;
             }
         } catch (Throwable ignore) { }
+        if (!overlayMode) {
+            try { AudioBeat.ensure(getContext(), false); } catch (Throwable ignore) { }
+        }
         super.onDetachedFromWindow();
     }
 
@@ -363,6 +391,8 @@ public class PetView extends View {
         });
         BitmapFactory.Options o = new BitmapFactory.Options();
         o.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        // 旧的几张先记下来，新的解完再回收；当前正在显示的那张（pet 指向它）先留给 GC
+        ArrayList<Bitmap> oldBmps = new ArrayList<Bitmap>(myBmps);
         myBmps.clear();
         myNames.clear();
         myFiles.clear();
@@ -370,9 +400,18 @@ public class PetView extends View {
         for (int k = 0; k < max; k++) {
             File f = list.get(k);
             Bitmap b = null;
-            try { b = BitmapFactory.decodeFile(f.getAbsolutePath(), o); } catch (Throwable ignore) { }
+            try {
+                // 先量尺寸再按 2 的幂采样解码：以前直接全尺寸 ARGB_8888 解码再缩，大图瞬间吃几十 MB
+                BitmapFactory.Options ob = new BitmapFactory.Options();
+                ob.inJustDecodeBounds = true;
+                BitmapFactory.decodeFile(f.getAbsolutePath(), ob);
+                int sample = 1;
+                while (ob.outHeight > 0 && ob.outHeight / (sample * 2) >= 900) sample *= 2;
+                o.inSampleSize = sample;
+                b = BitmapFactory.decodeFile(f.getAbsolutePath(), o);
+            } catch (Throwable ignore) { }
             if (b == null) continue;
-            // 太大就缩到 900 高，省内存
+            // 采样后仍高于 900 的，再精确缩到 900 高
             if (b.getHeight() > 900) {
                 int nh = 900, nw = Math.max(1, Math.round(b.getWidth() * (900f / b.getHeight())));
                 Bitmap s = Bitmap.createScaledBitmap(b, nw, nh, true);
@@ -395,8 +434,21 @@ public class PetView extends View {
             if (nm.length() == 0) nm = "我的萌宠";
             myNames.add(nm);
         }
+        // 回收被换掉的旧图（pet 正引用的那张不能回收）
+        for (int k = 0; k < oldBmps.size(); k++) {
+            Bitmap ob = oldBmps.get(k);
+            if (ob != null && ob != pet && !ob.isRecycled()) {
+                try { ob.recycle(); } catch (Throwable ignore) { }
+            }
+        }
         while (myRects.size() < myBmps.size()) myRects.add(new RectF());
         while (myDelRects.size() < myBmps.size()) myDelRects.add(new RectF());
+        // 删过萌宠后列表变短：把多出来的命中矩形删掉并清空旧坐标，
+        // 否则残留的旧矩形会压在「加我的萌宠」卡片上抢点击（点上传直接跳回主画面）
+        while (myRects.size() > myBmps.size()) myRects.remove(myRects.size() - 1);
+        while (myDelRects.size() > myBmps.size()) myDelRects.remove(myDelRects.size() - 1);
+        for (int k = 0; k < myRects.size(); k++) myRects.get(k).setEmpty();
+        for (int k = 0; k < myDelRects.size(); k++) myDelRects.get(k).setEmpty();
         // 选中的那只如果已经不在了，退回第一只
         if (isMy(petIdx) && !petValid(petIdx)) {
             petIdx = 0;
@@ -608,6 +660,8 @@ public class PetView extends View {
     public void setOverlayMode(boolean v) {
         if (overlayMode == v) return;
         overlayMode = v;
+        // 主界面要常亮，桌面悬浮不能常亮：否则退后台悬浮时车机一直不息屏
+        setKeepScreenOn(!v);
         if (vw > 0 && vh > 0) onSizeChanged(vw, vh, 0, 0);
         invalidate();
     }
@@ -626,8 +680,12 @@ public class PetView extends View {
     private WalkListener walkListener;
     public void setWalkListener(WalkListener l) { walkListener = l; }
 
-    /** 悬浮萌宠是否正在散步（主界面据此暂停雨雪绘制，避免双份开销） */
-    public static volatile boolean overlayWalking = false;
+    /**
+     * 悬浮萌宠是否正在散步：悬浮那只自己据此暂停雨雪绘制，避免「一边平移窗口一边刷特效」。
+     * 必须是实例字段——以前写成 static，主界面那份 PetView 每帧 update() 都会把它清零，
+     * 悬浮那只永远读不到 true，等于没生效。
+     */
+    private boolean overlayWalking = false;
     /** 上一次真正画完的时间：悬浮服务据此判断「这边是不是卡死了」 */
     static volatile long overlayFrameAt = 0L;
 
@@ -706,8 +764,6 @@ public class PetView extends View {
                 new int[]{0x00000000, 0x00000000, 0x1C000000},
                 new float[]{0f, 0.62f, 1f}, Shader.TileMode.CLAMP);
 
-        applyBg();
-
         // 换宠按钮只在横版大窗出现，1/3 分屏窄窗不加
         btnR = Math.max(dp(44), vh * 0.050f);
         btnCx = dp(26) + btnR;
@@ -780,6 +836,7 @@ public class PetView extends View {
                 downAt = SystemClock.uptimeMillis();
                 // 歌词没锁住时：按住歌词那一块就能直接上下拖
                 lyricDrag = false;
+                lyricDragMoved = false;
                 if (!overlayMode && !narrow && !bgMenuOpen && !tunerOpen && !pickerOpen
                         && lyricOn && !lyricLock && inLyricBox(e.getX(), e.getY())) {
                     lyricDrag = true;
@@ -792,6 +849,20 @@ public class PetView extends View {
                 // 设置页：落点若在滑块上，直接开始拖动（边拖边生效）
                 setRow = -1;
                 setScrollDrag = false;
+                setScrollMoved = false;
+                pickerDragRow = -1;
+                pickerDragging = false;
+                if (bgMenuOpen && !narrow && bgPage == PG_PETS) {
+                    for (int g = 0; g < 3; g++) {
+                        if (pickerScrollMax[g] > 0f && e.getY() >= pickerRowTop[g] && e.getY() <= pickerRowBottom[g]) {
+                            pickerDragRow = g;
+                            pickerDragX = e.getX();
+                            pickerDragY = e.getY();
+                            pickerDragStartScroll = pickerScrollX[g];
+                            break;
+                        }
+                    }
+                }
                 if (bgMenuOpen && bgPage == PG_SETTINGS && !narrow) {
                     int row = setRowAt(e.getX(), e.getY());
                     if (row > 0) {
@@ -808,12 +879,34 @@ public class PetView extends View {
                 }
                 return true;
             case MotionEvent.ACTION_MOVE:
+                if (pickerDragRow >= 0) {
+                    float pdx = e.getX() - pickerDragX;
+                    float pdy = e.getY() - pickerDragY;
+                    // 必须明显是横向滑动（>16dp 且横向位移大于纵向）才算滑行：
+                    // 车机触摸按下时手抖一下不能把点击吞掉，否则「加我的萌宠」点了没反应
+                    if (!pickerDragging && Math.abs(pdx) > dp(16f) && Math.abs(pdx) > Math.abs(pdy)) {
+                        pickerDragging = true;
+                    }
+                    if (pickerDragging) {
+                        int pg = pickerDragRow;
+                        pickerScrollX[pg] = Math.max(0f,
+                                Math.min(pickerScrollMax[pg], pickerDragStartScroll - pdx));
+                        invalidate();
+                        return true;
+                    }
+                    // 还没真正滑起来：不吞事件，留到 UP 时按点击处理
+                    return true;
+                }
                 if (lyricDrag) {
-                    float dy = (e.getY() - lyricGrabY) / Math.max(1f, vh);
+                    float ldx = e.getX() - lyricGrabX;
+                    float ldy = e.getY() - lyricGrabY;
+                    if (!lyricDragMoved && Math.hypot(ldx, ldy) <= dp(12f)) return true;
+                    lyricDragMoved = true;
+                    float dy = ldy / Math.max(1f, vh);
                     lyricShift = Math.max(lyricMinShift(), Math.min(lyricMaxShift(), lyricGrabShift + dy));
                     // 左右也能拖：整屏范围内自由挪，两边各留 3.5% 不出界
                     float bw2 = lyricBoxW > 0f ? lyricBoxW : vw * 0.44f;
-                    float dx2 = (e.getX() - lyricGrabX) / Math.max(1f, vw);
+                    float dx2 = ldx / Math.max(1f, vw);
                     lyricShiftX = clamp(lyricGrabShiftX + dx2, lyricMinShiftX(bw2), lyricMaxShiftX(bw2));
                     invalidate();
                     return true;
@@ -824,9 +917,15 @@ public class PetView extends View {
                     return true;
                 }
                 if (setScrollDrag && bgMenuOpen && bgPage == PG_SETTINGS) {
-                    float ns = setScrollGrab - (e.getY() - setScrollGrabY);
-                    setScroll = Math.max(0f, Math.min(setMaxScroll, ns));
-                    invalidate();
+                    // 只有真正滚动过才吞点击：车机触摸按下会有几像素抖动，不能拿位移直接判成滑动
+                    if (!setScrollMoved && Math.abs(e.getY() - setScrollGrabY) > dp(12f)) {
+                        setScrollMoved = true;
+                    }
+                    if (setScrollMoved) {
+                        float ns = setScrollGrab - (e.getY() - setScrollGrabY);
+                        setScroll = Math.max(0f, Math.min(setMaxScroll, ns));
+                        invalidate();
+                    }
                     return true;
                 }
                 if (overlayMode && dragListener != null) {
@@ -842,10 +941,34 @@ public class PetView extends View {
                 return true;
             case MotionEvent.ACTION_UP:
                 float dur = SystemClock.uptimeMillis() - downAt;
+                // 悬浮拖动时窗口跟着手指走，View 内的 x/y 几乎不变，
+                // 所以必须先记下「这轮到底拖没拖」，再清标志；拖过就绝不能当成点了一下
+                boolean wasOverlayDrag = overlayMode && (ovDragging || ovState == OV_DRAG);
                 if (overlayMode) ovDragging = false;
                 if (lyricDrag) {
-                    // 松手就把歌词新位置记住，重启也在那儿
                     lyricDrag = false;
+                    boolean wasTap = !lyricDragMoved && dur < 500;
+                    lyricDragMoved = false;
+                    if (wasTap) {
+                        // 解锁状态下按住歌词没动 = 点了一下：连点两下可以把歌词重新锁上
+                        long tn0 = SystemClock.uptimeMillis();
+                        if (lyricTapAt > 0L && tn0 - lyricTapAt < 480L
+                                && Math.hypot(e.getX() - lyricTapX, e.getY() - lyricTapY) < dp(80)) {
+                            lyricTapAt = 0L;
+                            lyricLock = true;
+                            lyricDrag = false;
+                            if (prefs != null) prefs.edit().putBoolean("set_lyric_lock", true).apply();
+                            lyricHint = "歌词已锁定";
+                            lyricHintAt = tn0;
+                        } else {
+                            lyricTapAt = tn0;
+                            lyricTapX = e.getX();
+                            lyricTapY = e.getY();
+                        }
+                        invalidate();
+                        return true;
+                    }
+                    // 松手就把歌词新位置记住，重启也在那儿
                     if (prefs != null) prefs.edit().putFloat("set_lyric_shift", lyricShift).putFloat("set_lyric_sx", lyricShiftX).apply();
                     invalidate();
                     return true;
@@ -882,11 +1005,19 @@ public class PetView extends View {
                 }
                 if (setScrollDrag) {
                     setScrollDrag = false;
-                    // 拖过就不当点击；没拖动则照常当一下点击
-                    if (Math.abs(e.getY() - setScrollGrabY) > dp(6f)) {
+                    // 真正滚动过才吞点击；只是按下时手抖一下不算，照样交给 handleBgTap
+                    if (setScrollMoved) {
+                        setScrollMoved = false;
                         invalidate();
                         return true;
                     }
+                }
+                if (bgMenuOpen && bgPage == PG_PETS) {
+                    boolean pDragged = pickerDragging;
+                    pickerDragRow = -1;
+                    pickerDragging = false;
+                    if (!pDragged) handleBgTap(e.getX(), e.getY());
+                    return true;
                 }
                 if (bgMenuOpen) {
                     handleBgTap(e.getX(), e.getY());
@@ -918,7 +1049,7 @@ public class PetView extends View {
                     clockTapX = e.getX();
                     clockTapY = e.getY();
                 }
-                if (Math.hypot(e.getX() - downX, e.getY() - downY) < dp(40)) {
+                if (!wasOverlayDrag && Math.hypot(e.getX() - downX, e.getY() - downY) < dp(40)) {
                     if (dur >= 900) {
                         if (!overlayMode && !narrow && inWideClock(downX, downY)) {
                             // 长按时间/日期那一块：打开时间/日期调节面板（跟着位置走）
@@ -937,10 +1068,24 @@ public class PetView extends View {
                 // 手指被系统收回：把歌词拖动收尾，别让它卡在拖动状态
                 if (lyricDrag) {
                     lyricDrag = false;
+                    lyricDragMoved = false;
                     if (prefs != null) prefs.edit().putFloat("set_lyric_shift", lyricShift).putFloat("set_lyric_sx", lyricShiftX).apply();
                 }
                 setRow = -1;
                 setScrollDrag = false;
+                setScrollMoved = false;
+                pickerDragRow = -1;
+                pickerDragging = false;
+                // 悬浮拖动被系统收回（来电话 / 切窗口）：同样要清掉拎起标志并落回地面，
+                // 否则会一直悬空卡在 OV_DRAG，之后再也不散步
+                if (overlayMode) {
+                    ovDragging = false;
+                    if (ovState == OV_DRAG) {
+                        ovState = OV_IDLE;
+                        ovStateAt = SystemClock.uptimeMillis();
+                        ovNextAt = ovStateAt + 700L;
+                    }
+                }
                 invalidate();
                 return true;
         }
@@ -988,6 +1133,11 @@ public class PetView extends View {
     private void drawFrame(Canvas c) {
         now = SystemClock.uptimeMillis();
         refreshNight();
+        // 律动灯条：开关开着就确保音频采集在跑（有权限才启动，内部限流）
+        if (!overlayMode && now - lbCheckAt > 400L) {
+            lbCheckAt = now;
+            try { AudioBeat.ensure(getContext(), lbOn); } catch (Throwable ignore) { }
+        }
         float dt = firstFrame ? 0.016f : Math.min(0.05f, (now - lastDraw) / 1000f);
         lastDraw = now;
         firstFrame = false;
@@ -1006,9 +1156,9 @@ public class PetView extends View {
             } catch (Throwable ignore) {
                 postInvalidateDelayed(16);
             }
-        } else {
-            postInvalidateDelayed(120);      // 不在窗口/熄屏：慢一点继续问，别彻底停
         }
+        // 不在窗口 / 熄屏：不排下一帧（以前排 120ms 等于熄屏后还 8fps 全量重绘）。
+        // 唤醒靠 onAttachedToWindow() 和 ACTION_SCREEN_ON 里的 invalidate()。
     }
 
     /* 字体只造一次：早先每个绘制函数每帧都 Typeface.create 一遍，几十次/帧，车机上就是掉帧元凶 */
@@ -1234,10 +1384,11 @@ public class PetView extends View {
     /* ---------------- 绘制 ---------------- */
 
     private void drawScene(Canvas c, float t) {
-        boolean custVideo = customBg && custIdx >= 0 && custIdx < custType.length && custType[custIdx] == 0;
+        boolean custVideo = customBg && custIdx >= 0 && custIdx < customCount() && custIdx < custType.length && custType[custIdx] == 0;
         boolean custPic = customBg && !videoBg && custImage != null && !custImage.isRecycled();
         if (!overlayMode && !narrow && (videoBg || custVideo || custPic)) {
             if (custPic) drawCover(c, custImage);
+            drawLightBars(c, t);
             drawClock(c);
             drawLyrics(c);
             if (bgMenuOpen) drawBgMenu(c);
@@ -1255,6 +1406,7 @@ public class PetView extends View {
             c.drawCircle(0, 0, 1f, tmpPaint);
             c.restore();
             drawWeather(c);
+            drawLightBars(c, t);
         }
 
         float hop = 0f, squash = 0f;
@@ -1577,23 +1729,82 @@ public class PetView extends View {
     private Typeface fontFor(int i) {
         if (i <= 0 || i >= FONT_FILE.length) return tfMed();
         if (fontCache[i] != null) return fontCache[i];
+        String how = "res";
+        Throwable err = null;
+        Typeface tf = null;
+        // 1) res/font 资源字体（最稳，和标题字体同一条加载路径）
         try {
-            Typeface tf = Typeface.createFromAsset(getContext().getAssets(), FONT_FILE[i]);
-            if (tf == null) throw new RuntimeException("createFromAsset returned null");
-            fontCache[i] = tf;
+            if (FONT_RES[i] != 0) tf = getResources().getFont(FONT_RES[i]);
         } catch (Throwable e) {
-            // 不再静默吞掉：打 logcat 并落 crash.log，便于在车机上排查是哪个字体加载失败
-            Log.e("mengcong", "load lyric font failed: " + FONT_FILE[i], e);
-            try { CrashLog.write(getContext(), "FONT@" + FONT_FILE[i], e); } catch (Throwable ignore) { }
-            fontCache[i] = tfMed();
+            err = e;
         }
-        return fontCache[i];
+        // 2) assets 兜底
+        if (tf == null) {
+            how = "asset";
+            try {
+                tf = Typeface.createFromAsset(getContext().getAssets(), FONT_FILE[i]);
+            } catch (Throwable e) {
+                if (err == null) err = e;
+            }
+        }
+        // 3) 系统字体族兜底：宁可字形不完美，也不能永远显示成默认无衬线
+        if (tf == null) {
+            how = "sys";
+            try {
+                tf = Typeface.create(FONT_SYS[i], Typeface.NORMAL);
+            } catch (Throwable e) {
+                if (err == null) err = e;
+            }
+        }
+        if (tf == null) {
+            how = "fail";
+            tf = tfMed();
+        }
+        fontCache[i] = tf;
+        // 每种字体只在第一次加载时记一条日志：下次还有问题，一看 crash.log 就知道卡在哪一步
+        if (!fontLogged[i]) {
+            fontLogged[i] = true;
+            try {
+                Log.e("mengcong", "load lyric font " + i + " via " + how, err);
+                CrashLog.write(getContext(), "FONTLOAD@" + i + "=" + how + (err != null ? " (" + err + ")" : ""), null);
+            } catch (Throwable ignore) { }
+        }
+        return tf;
     }
 
-    /** 字体预览图：走 drawable 资源解码（懒加载 + resBmp 缓存），不在每帧读图 */
+    /** 字体预览图：走 drawable 资源解码（懒加载 + resBmp 缓存），不在每帧读图；首次用时按墨迹裁掉透明留白 */
     private Bitmap fontPrevBmp(int k) {
         if (k < 0 || k >= FP_RES.length) return null;
-        return resBmp(FP_RES[k]);
+        Bitmap cut = fontPrevCut.get(k);
+        if (cut != null && !cut.isRecycled()) return cut;
+        Bitmap src = resBmp(FP_RES[k]);
+        if (src == null || src.isRecycled()) return src;
+        cut = src;
+        try {
+            int w = src.getWidth(), h = src.getHeight();
+            int[] px = new int[w * h];
+            src.getPixels(px, 0, w, 0, 0, w, h);
+            int minX = w, minY = h, maxX = -1, maxY = -1;
+            for (int yy = 0; yy < h; yy++) {
+                int off = yy * w;
+                for (int xx = 0; xx < w; xx++) {
+                    if ((px[off + xx] >>> 24) > 24) {
+                        if (xx < minX) minX = xx;
+                        if (xx > maxX) maxX = xx;
+                        if (yy < minY) minY = yy;
+                        if (yy > maxY) maxY = yy;
+                    }
+                }
+            }
+            if (maxX >= minX && maxY >= minY) {
+                cut = Bitmap.createBitmap(src, minX, minY, maxX - minX + 1, maxY - minY + 1);
+            }
+        } catch (Throwable e) {
+            softError("fontprev.crop", e);
+            cut = src;
+        }
+        fontPrevCut.put(k, cut);
+        return cut;
     }
 
     private void resetLyric() {
@@ -1606,6 +1817,7 @@ public class PetView extends View {
 
     private void drawLyricLine(Canvas c, String s, float cx, float y, float size, int color, float boxW) {
         if (s == null || s.length() == 0) return;
+        tmpPaint.setTypeface(fontFor(fontIdx));
         tmpPaint.setTextSize(size);
         float w = tmpPaint.measureText(s);
         if (w > boxW && w > 0f) tmpPaint.setTextSize(size * (boxW / w));
@@ -1643,52 +1855,68 @@ public class PetView extends View {
 
     private void drawPicker(Canvas c) {
         tmpPaint.setShader(null);
-        // 每次重画先把删除叉的命中区清空，只有画到的「我的萌宠」才重新填
+        // 每次重画先把删除叉、我的萌宠、「加我的萌宠」的命中区全部清空，只有这一帧真正画到的才重新填
         for (int q = 0; q < myDelRects.size(); q++) myDelRects.get(q).setEmpty();
+        for (int q = 0; q < myRects.size(); q++) myRects.get(q).setEmpty();
+        addRect.setEmpty();
         tmpPaint.setStyle(Paint.Style.FILL);
         tmpPaint.setColor(0x8A2A2340);
         c.drawRect(0, 0, vw, vh, tmpPaint);
 
-        // 两行分组：第一行默认萌宠，第二行后加的新萌宠 + 我的萌宠 + 「加萌宠」入口
+        // 三行分组：第一行默认萌宠，第二行 6.4 要 9.9 元萌宠，第三行「我的萌宠」+「加萌宠」
         int row1 = Math.min(6, PET_RES.length);
         int builtinRow2 = PET_RES.length - row1;
         int myCnt = myBmps.size();
-        int row2 = builtinRow2 + myCnt + 1;
+        int[] cnts = {row1, builtinRow2, myCnt + 1};
+        String[] labels = {"默认萌宠", "6.4 要 9.9元萌宠", "我的萌宠"};
 
         float gap = dp(14);
+        // 卡片宽度沿用原来的算法，不因为一行放不下就缩小
         float cardW = Math.min(vw * 0.155f, vh * 0.28f);
-        int maxCnt = Math.max(row1, row2);
-        cardW = Math.min(cardW, (vw * 0.94f - (maxCnt - 1) * gap) / maxCnt);
-        float cardH = cardW * 1.32f;
-        float labelH = vh * 0.062f;
-        float gapY = vh * 0.045f;
-        float totalH = labelH * 2 + cardH * 2 + gapY;
-        float y0 = Math.max(vh * 0.06f, (vh - totalH) * 0.5f);
+        float labelH = vh * 0.036f;
+        float gapY = vh * 0.008f;
+        float areaTop = vh * 0.185f, areaBottom = vh * 0.985f;   // 让开顶部标题和返回键
+        float availH = areaBottom - areaTop;
+        float cardH = Math.min(cardW * 1.22f, (availH - 3f * labelH - 2f * gapY) / 3f);
+        if (cardH < vh * 0.09f) cardH = vh * 0.09f;
+        float totalH = labelH * 3f + cardH * 3f + gapY * 2f;
+        float y0 = areaTop + Math.max(0f, (availH - totalH) * 0.5f);
 
         float nameSize = Math.min(vh * 0.025f, cardW * 0.20f);
         float tagSize = Math.min(vh * 0.015f, cardW * 0.12f);
         float rad = dp(16);
+        float vpL = vw * 0.03f, vpR = vw * 0.97f;      // 每行可视范围
+        float vpW = vpR - vpL;
 
         tmpPaint.setTextAlign(Paint.Align.CENTER);
         tmpPaint.setTypeface(tfMed());
 
-        for (int g = 0; g < 2; g++) {
-            int cnt = g == 0 ? row1 : row2;
-            if (cnt <= 0) continue;
+        for (int g = 0; g < 3; g++) {
+            int cnt = cnts[g];
+            if (g < 2 && cnt <= 0) continue;
             float ty = y0 + g * (labelH + cardH + gapY);
+            float top = ty + labelH;
+            pickerRowTop[g] = top;
+            pickerRowBottom[g] = top + cardH;
 
-            tmpPaint.setTextSize(vh * 0.028f);
+            tmpPaint.setTextSize(vh * 0.024f);
             tmpPaint.setColor(0xE6FFFFFF);
-            String lab = g == 0 ? "默认萌宠" : "6.4 要 9.9元萌宠";
             tmpPaint.setTextAlign(Paint.Align.LEFT);
-            float labW = tmpPaint.measureText(lab);
-            c.drawText(lab, (vw - labW) * 0.5f, ty + labelH * 0.5f + vh * 0.010f, tmpPaint);
+            float labW = tmpPaint.measureText(labels[g]);
+            c.drawText(labels[g], (vw - labW) * 0.5f, ty + labelH * 0.68f, tmpPaint);
             tmpPaint.setTextAlign(Paint.Align.CENTER);
 
-            float top = ty + labelH;
             float rowW = cnt * cardW + (cnt - 1) * gap;
-            float x0 = (vw - rowW) * 0.5f;
+            float maxScroll = Math.max(0f, rowW - vpW);
+            pickerScrollMax[g] = maxScroll;
+            if (pickerScrollX[g] > maxScroll) pickerScrollX[g] = maxScroll;
+            if (pickerScrollX[g] < 0f) pickerScrollX[g] = 0f;
+            float x0 = (maxScroll > 0f) ? (vpL - pickerScrollX[g]) : ((vw - rowW) * 0.5f);
 
+            int savP = c.save();
+            if (maxScroll > 0f) {
+                c.clipRect(vpL - dp(2f), top - dp(2f), vpR + dp(2f), top + cardH + dp(2f));
+            }
             for (int j = 0; j < cnt; j++) {
                 float l = x0 + j * (cardW + gap);
                 RectF rc;
@@ -1697,14 +1925,13 @@ public class PetView extends View {
                 if (g == 0) {
                     petId = j;
                     rc = cardRect[petId];
-                } else if (j < builtinRow2) {
+                } else if (g == 1) {
                     petId = row1 + j;
                     rc = cardRect[petId];
-                } else if (j < builtinRow2 + myCnt) {
-                    int k = j - builtinRow2;
-                    petId = MY_BASE + k;
-                    while (myRects.size() <= k) myRects.add(new RectF());
-                    rc = myRects.get(k);
+                } else if (j < myCnt) {
+                    petId = MY_BASE + j;
+                    while (myRects.size() <= j) myRects.add(new RectF());
+                    rc = myRects.get(j);
                 } else {
                     isAdd = true;
                     rc = addRect;
@@ -1738,10 +1965,10 @@ public class PetView extends View {
                     tmpPaint.setTextAlign(Paint.Align.CENTER);
                     tmpPaint.setTextSize(nameSize * 0.92f);
                     tmpPaint.setColor(0xFFFFFFFF);
-                    c.drawText("加我的萌宠", rc.centerX(), top + cardH - vh * 0.026f, tmpPaint);
+                    c.drawText("加我的萌宠", rc.centerX(), top + cardH - cardH * 0.17f, tmpPaint);
                     tmpPaint.setTextSize(tagSize);
                     tmpPaint.setColor(0x8CFFFFFF);
-                    c.drawText("扫码传图", rc.centerX(), top + cardH - vh * 0.009f, tmpPaint);
+                    c.drawText("扫码传图", rc.centerX(), top + cardH - cardH * 0.055f, tmpPaint);
                     tmpPaint.setTextAlign(Paint.Align.LEFT);
                     continue;
                 }
@@ -1758,11 +1985,11 @@ public class PetView extends View {
                 // 缩略图（贴图缺失时跳过，避免空指针）
                 Bitmap b = petBmpAt(petId);
                 if (b != null && !b.isRecycled()) {
-                    float boxW = cardW * 0.84f, boxH = cardH * 0.66f;
+                    float boxW = cardW * 0.84f, boxH = cardH * 0.62f;
                     float sc = Math.min(boxW / b.getWidth(), boxH / b.getHeight());
                     float dw = b.getWidth() * sc, dh = b.getHeight() * sc;
                     float dl = l + (cardW - dw) * 0.5f;
-                    float dt = top + cardH * 0.06f + (boxH - dh) * 0.5f;
+                    float dt = top + cardH * 0.055f + (boxH - dh) * 0.5f;
                     dst.set(dl, dt, dl + dw, dt + dh);
                     c.drawBitmap(b, null, dst, petPaint);
                 }
@@ -1772,11 +1999,11 @@ public class PetView extends View {
                 tmpPaint.setTextSize(nameSize);
                 tmpPaint.setTypeface(tfMed());
                 tmpPaint.setColor(0xFFFFFFFF);
-                c.drawText(petNameAt(petId), l + cardW * 0.5f, top + cardH - vh * 0.026f, tmpPaint);
+                c.drawText(petNameAt(petId), l + cardW * 0.5f, top + cardH - cardH * 0.17f, tmpPaint);
                 tmpPaint.setTextSize(tagSize);
                 tmpPaint.setColor(sel ? 0xCCFFFFFF : 0x8CFFFFFF);
                 String tag = isMy(petId) ? "MINE" : PET_TAG[petId];
-                c.drawText(tag, l + cardW * 0.5f, top + cardH - vh * 0.009f, tmpPaint);
+                c.drawText(tag, l + cardW * 0.5f, top + cardH - cardH * 0.055f, tmpPaint);
                 tmpPaint.setTextAlign(Paint.Align.LEFT);
 
                 // 我的萌宠：右上角加个删除叉
@@ -1800,6 +2027,37 @@ public class PetView extends View {
                     tmpPaint.setStyle(Paint.Style.FILL);
                     tmpPaint.setStrokeCap(Paint.Cap.BUTT);
                 }
+            }
+            c.restoreToCount(savP);
+
+            // 还能往左/右滑时，边上给个小箭头提示
+            if (maxScroll > 0f) {
+                float cy2 = top + cardH * 0.5f;
+                tmpPaint.setStyle(Paint.Style.FILL);
+                tmpPaint.setColor(0x66000000);
+                if (pickerScrollX[g] > dp(2f)) {
+                    c.drawCircle(vpL + dp(2f), cy2, dp(13f), tmpPaint);
+                }
+                if (pickerScrollX[g] < maxScroll - dp(2f)) {
+                    c.drawCircle(vpR - dp(2f), cy2, dp(13f), tmpPaint);
+                }
+                tmpPaint.setStyle(Paint.Style.STROKE);
+                tmpPaint.setStrokeWidth(dp(2.4f));
+                tmpPaint.setStrokeCap(Paint.Cap.ROUND);
+                tmpPaint.setColor(0xE6FFFFFF);
+                float cr = dp(5f);
+                if (pickerScrollX[g] > dp(2f)) {
+                    float ccx = vpL + dp(2f);
+                    c.drawLine(ccx + cr * 0.4f, cy2 - cr, ccx - cr * 0.5f, cy2, tmpPaint);
+                    c.drawLine(ccx - cr * 0.5f, cy2, ccx + cr * 0.4f, cy2 + cr, tmpPaint);
+                }
+                if (pickerScrollX[g] < maxScroll - dp(2f)) {
+                    float ccx = vpR - dp(2f);
+                    c.drawLine(ccx - cr * 0.4f, cy2 - cr, ccx + cr * 0.5f, cy2, tmpPaint);
+                    c.drawLine(ccx + cr * 0.5f, cy2, ccx - cr * 0.4f, cy2 + cr, tmpPaint);
+                }
+                tmpPaint.setStrokeCap(Paint.Cap.BUTT);
+                tmpPaint.setStyle(Paint.Style.FILL);
             }
         }
         tmpPaint.setTextAlign(Paint.Align.LEFT);
@@ -1902,6 +2160,13 @@ public class PetView extends View {
     }
 
     private void handlePickerTap(float x, float y) {
+        // 「加我的萌宠」先判：它在第三行末尾，和「我的萌宠」同处一行，
+        // 顺序反了的话旧矩形/边界重叠会把它抢走，表现为点上传没二维码
+        if (!addRect.isEmpty() && addRect.contains(x, y)) {
+            if (addPetHook != null) addPetHook.run();
+            invalidate();
+            return;
+        }
         for (int i = 0; i < PET_RES.length; i++) {
             if (cardRect[i].contains(x, y)) {
                 pickerOpen = false;
@@ -1910,21 +2175,13 @@ public class PetView extends View {
                 return;
             }
         }
-        for (int k = 0; k < myRects.size(); k++) {
-            if (myRects.get(k).contains(x, y)) {
+        for (int k = 0; k < myRects.size() && k < myBmps.size(); k++) {
+            if (!myRects.get(k).isEmpty() && myRects.get(k).contains(x, y)) {
                 pickerOpen = false;
                 switchPet(MY_BASE + k);
                 invalidate();
                 return;
             }
-        }
-        // 「加我的萌宠」：交给 Activity 打开扫码上传面板；换宠面板留着不关，关掉二维码后还能在这挑
-        if (addRect.contains(x, y)) {
-            if (addPetHook != null) {
-                final Runnable hook = addPetHook;
-                post(hook);
-            }
-            return;
         }
         pickerOpen = false;
         invalidate();
@@ -2413,9 +2670,16 @@ public class PetView extends View {
     private boolean videoBg = false;
 
     /* ---- 手机上传的自定义素材（名字/类型/缩略图由 Activity 维护） ---- */
+    /** 自定义素材上限：卡片槽位固定 24 个（含「＋」上传入口），再多 bgRect 会数组越界 */
+    public static final int MAX_CUSTOM = 23;
     private String[] custName = new String[0];
     private int[] custType = new int[0];          // 0=视频 1=图片
     private Bitmap[] custThumb = new Bitmap[0];
+
+    /** 实际可展示的自定义素材数（封顶 MAX_CUSTOM，历史多出来的文件不参与绘制/点击） */
+    private int customCount() {
+        return Math.min(custName.length, MAX_CUSTOM);
+    }
     private boolean customBg = false;             // 当前背景是自定义素材
     private int custIdx = -1;
     private Bitmap custImage = null;              // 自定义图片背景
@@ -2432,6 +2696,7 @@ public class PetView extends View {
     private boolean lyricLock = true;      // 歌词锁定：true=锁住不许拖，false=可在画面上拖动
     private float lyricShift = 0f;         // 歌词整块相对默认位置的上下偏移（占屏高的比例）
     private boolean lyricDrag = false;     // 正在拖动歌词
+    private boolean lyricDragMoved = false; // 本轮按下后是否真的拖动过（没动就是点击）
     private float lyricGrabY = 0f;         // 按下时手指的 y
     private float lyricGrabShift = 0f;     // 按下时歌词的上下偏移
     private float lyricShiftX = 0f;        // 歌词整块相对默认位置的左右偏移（占屏宽的比例）
@@ -2444,21 +2709,33 @@ public class PetView extends View {
     private String lyricHint = "";
     private int fontIdx = 0;               // 歌词字体：0 默认 1 马善政 2 志莽行书 3 龙藏 4 刘建毛草
     private final Typeface[] fontCache = new Typeface[5];
+    /**
+     * 歌词字体加载方式：优先走 res/font 资源（getResources().getFont），和标题用的 zcool_huangyou 同一条路。
+     * 以前走 assets/fonts + Typeface.createFromAsset，在某些车机 ROM 上返回失败（异常被吞成默认字体），
+     * 表现就是「怎么点字体，歌词都不变」。assets 的旧路径留作兜底，再不行退到系统字体族，保证肉眼能看出变化。
+     */
+    private static final int[] FONT_RES = {0,
+            R.font.mashanzheng, R.font.zhimangxing, R.font.longcang, R.font.liujianmaocao};
     private static final String[] FONT_FILE = {null,
             "fonts/MaShanZheng.ttf", "fonts/ZhiMangXing.ttf",
             "fonts/LongCang.ttf", "fonts/LiuJianMaoCao.ttf"};
+    /** 每种字体的兜底系统字体族（万一资源、assets 都加载不了，也要让用户看见字体确实换了） */
+    private static final String[] FONT_SYS = {null, "serif", "cursive", "monospace", "sans-serif-condensed"};
+    private final boolean[] fontLogged = new boolean[5];
     // 预览图格子 k -> 资源：0 默认->fp4(微软雅黑)，1 马善政->fp0，2 志莽->fp1，3 龙藏->fp2，4 毛草->fp3
     // 走 res/drawable-nodpi（编译期由 aapt2 校验，运行期 decodeResource 不会像 assets 那样静默失败）
     private static final int[] FP_RES = {
             R.drawable.fp4, R.drawable.fp0, R.drawable.fp1, R.drawable.fp2, R.drawable.fp3};
     public static float floatPct = 100f;   // 退后台悬浮萌宠大小百分比
     private int setRow = -1;               // 正在拖的行：1 歌词 2 时间 3 日期 5 悬浮
-    private final RectF[] setRowRect = newRectFs(14);
-    private int setExpand = 0;             // 设置页展开的卡片：0 无 1 歌词字体 2 时间位置
+    private final RectF[] setRowRect = newRectFs(15);
+    private int setExpand = 0;             // 设置页展开的卡片：0 无 1 歌词字体 2 时间位置 3 律动灯条
+    private long setFontPreviewAt = 0L;    // 刚点完字体预览：让卡片短暂变半透明，能直接看到背后歌词换了字体
     private float setScroll = 0f;          // 设置页内容上下滚动偏移
     private float setMaxScroll = 0f;
     private float setContentTop = 0f, setContentBottom = 0f;
     private boolean setScrollDrag = false;
+    private boolean setScrollMoved = false; // 只有真正滚动过才吞点击，手指轻抖不算
     private float setScrollGrabY = 0f, setScrollGrab = 0f;
     private final RectF[] setFontRect = newRectFs(8);
     private final RectF[] setPosRect = newRectFs(8);
@@ -2477,7 +2754,32 @@ public class PetView extends View {
     static boolean walkOn = true;     // 退后台萌宠自己散步（静态：设置页一改，悬浮那只立刻跟着变）
     static int walkSpeed = 0;         // 0 慢 · 1 中 · 2 快
     private RectF setChipRain = new RectF(), setChipSnow = new RectF(); // 效果预览两颗胶囊
-    private boolean wxOn = true;             // 天气特效总开关
+    private boolean wxOn = true;           // 天气特效总开关
+
+    /* ---- 左右音乐律动灯条（设置→歌词→律动灯条）：开关 lbOn；样式 1 霓虹 2 极光 3 星尘 4 三线 ---- */
+    private static final String[] LB_NAME = {"关闭", "霓虹", "极光", "星尘", "三线"};
+    private static final String[] LB_DESC = {"", "分段灯柱 · 点亮", "柔光边晕 · 呼吸", "星点微光 · 明灭", "三色细线 · 滑动"};
+    private boolean lbOn = true;           // 灯条总开关（关了不画，样式保留，再开自动选回上次那款）
+    private int lbStyle = 1;               // 当前灯条样式（1~4，默认霓虹分段灯柱；关开关也不丢）
+    private final RectF[] setLbRect = newRectFs(6);    // 灯条预览卡片（两列两行）命中区
+    private final RectF setLbCard = new RectF();       // 灯条展开卡片区域
+    private RectF setLbSwitch = new RectF(), setLbBadge = new RectF();  // 律动灯条开关 / 状态徽标
+    private final RectF lbTmp = new RectF();           // 灯条绘制复用的临时矩形
+    private float lbEnergy = 0f;           // 音乐活跃度 0~1（播放中升起来，停了落回去）
+    private float lbGain = 1f;             // 浅色壁纸上的提亮倍数（深色/夜间为 1）
+    private long lbPosLast = -1L;          // 上一次拿到的播放进度（变了就说明音乐在走）
+    private long lbMoveAt = 0L;            // 进度最近一次变化的时间
+    private long lbLastAt = 0L;            // 上一帧时间（算 dt 用）
+    private long lbCheckAt = 0L;           // 上次检查音频采集的时间（限流）
+    private boolean lbPermAsked = false;   // 本次启动是否已经自动要过录音权限
+    private LinearGradient[] lbFShaders;   // 极光边晕：横向分条渐变（按尺寸缓存）
+    private float lbFW = -1f, lbFH = -1f;
+    private LinearGradient[] lbRShaders;   // 三线律动：三条线的竖向渐隐（y 局部 0~1）
+    private LinearGradient lbDarkL, lbDarkR; // 浅色壁纸上的两侧淡暗边影（衬出灯条）
+    private float lbDW = -1f, lbDH = -1f;
+    private static final int LB_STARS = 44; // 星尘：每侧 44 颗
+    private float[] lbStarFx, lbStarFy, lbStarR, lbStarA, lbStarPh, lbStarSp;
+    private int[] lbStarC;
     private RectF setReset = new RectF();  // 一键恢复默认设置
     private RectF setClose = new RectF();  // 设置页右上角「×」关闭框
     private RectF menuClose = new RectF(); // 顶层菜单右上角「×」关闭框
@@ -2528,7 +2830,7 @@ public class PetView extends View {
         custName = (names == null) ? new String[0] : names;
         custType = (types == null) ? new int[0] : types;
         custThumb = (thumbs == null) ? new Bitmap[0] : thumbs;
-        if (custIdx >= custName.length) custIdx = -1;
+        if (custIdx >= customCount()) custIdx = -1;
         invalidate();
     }
 
@@ -2565,11 +2867,11 @@ public class PetView extends View {
         return (vw / vh) >= 1.75f ? fitFull : fitTwo3;
     }
     public boolean isCustomVideo() {
-        return customBg && custIdx >= 0 && custIdx < custType.length && custType[custIdx] == 0;
+        return customBg && custIdx >= 0 && custIdx < customCount() && custIdx < custType.length && custType[custIdx] == 0;
     }
 
     private void chooseCustom(int i) {
-        if (i < 0 || i >= custName.length) return;
+        if (i < 0 || i >= customCount()) return;
         customBg = true;
         videoBg = false;
         custIdx = i;
@@ -2583,7 +2885,7 @@ public class PetView extends View {
 
     /** 删了别的素材后，序号往前挪了一位 */
     public void reselectCustom(int i) {
-        if (i < 0 || i >= custName.length) {
+        if (i < 0 || i >= customCount()) {
             clearCustomBg();
             return;
         }
@@ -2638,7 +2940,7 @@ public class PetView extends View {
 
     /** 自定义分组的卡片：素材 + 最后一张「扫码上传」 */
     private void drawCustomCards(Canvas c, float cy) {
-        int cnt = custName.length;
+        int cnt = customCount();
         int n = cnt + 1;
         float gap = dp(22);
         float cw = Math.min(vw * 0.24f, vh * 0.44f);
@@ -2649,7 +2951,7 @@ public class PetView extends View {
         float top = cy - ch * 0.5f;
         // 进本函数前对齐方式可能被 drawBack 等改成 LEFT，会让「＋」和文字整体偏右，这里锁成居中
         tmpPaint.setTextAlign(Paint.Align.CENTER);
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < n && i < bgRect.length; i++) {
             float l = x0 + i * (cw + gap);
             bgRect[i].set(l, top, l + cw, top + ch);
             if (i >= delRect.length) delRect[delRect.length - 1].setEmpty();
@@ -2784,6 +3086,21 @@ public class PetView extends View {
             return;
         }
         if (bgPage == PG_SETTINGS) {
+            // 先判钉在卡底与右上角的固定按钮（在滚动内容区之外）
+            if (setClose.contains(x, y)) {
+                bgPage = PG_TOP;
+                invalidate();
+                return;
+            }
+            if (setReset.contains(x, y)) {
+                resetAllSettings();
+                invalidate();
+                return;
+            }
+            // 下面都是滚动内容区里的行：只认真正画在可视区里的那一截。
+            // 被滚出去的行矩形还留着旧坐标，如果照样判命中，会压在「恢复默认设置」上面抢点击。
+            boolean inC = (y > setContentTop - dp(6f) && y < setContentBottom + dp(6f));
+            if (inC) {
             // 点徽标：重连车机歌词通道（不用去系统设置开权限）
             if (setBadge.contains(x, y)) {
                 XuiMedia.restart();
@@ -2853,24 +3170,69 @@ public class PetView extends View {
             if (setChipSlow.contains(x, y)) { pickWalkSpeed(0); return; }
             if (setChipMid.contains(x, y)) { pickWalkSpeed(1); return; }
             if (setChipFast.contains(x, y)) { pickWalkSpeed(2); return; }
-            if (setClose.contains(x, y)) {
-                bgPage = PG_TOP;
+            // 律动灯条总开关：关了不画灯条（保留上次样式），开了自动选回上次那款并展开预览图
+            if (setLbSwitch.contains(x, y)) {
+                lbOn = !lbOn;
+                lbLastAt = 0L;
+                if (prefs != null) prefs.edit().putBoolean("set_lb_on", lbOn).apply();
+                Context cx = getContext();
+                if (lbOn) {
+                    // 抓车机音乐要录音权限：没有就弹一次系统授权框
+                    if (!AudioBeat.hasPermission(cx)) {
+                        if (!lbPermAsked && cx instanceof Activity) {
+                            lbPermAsked = true;
+                            try {
+                                ((Activity) cx).requestPermissions(
+                                        new String[]{"android.permission.RECORD_AUDIO"}, 0x5A11);
+                            } catch (Throwable ignore) { }
+                        }
+                        try {
+                            Toast.makeText(cx, "需要允许录音权限，才能抓车机音乐节奏", Toast.LENGTH_LONG).show();
+                        } catch (Throwable ignore) { }
+                    }
+                    try { AudioBeat.ensure(cx, true); } catch (Throwable ignore) { }
+                } else {
+                    try { AudioBeat.ensure(cx, false); } catch (Throwable ignore) { }
+                }
                 invalidate();
                 return;
             }
-            // 歌词字体卡 / 时间位置卡：点缩略图直接选
-            boolean inC = (y > setContentTop - dp(6f) && y < setContentBottom + dp(6f));
-            if (setExpand == 1 && inC) {
-                for (int k = 0; k < 5; k++) {
-                    if (setFontRect[k].contains(x, y)) {
-                        fontIdx = k;
-                        if (prefs != null) prefs.edit().putInt("set_lyric_font", fontIdx).apply();
+            // 律动灯条卡（开关开着才显示）：点预览图直接选样式并落盘；卡片短暂半透明，能直接看到屏幕两侧真效果
+            if (lbOn) {
+                for (int k = 1; k <= 4; k++) {
+                    if (setLbRect[k].contains(x, y)) {
+                        lbStyle = k;
+                        lbLastAt = 0L;
+                        setFontPreviewAt = SystemClock.uptimeMillis();
+                        if (prefs != null) prefs.edit().putInt("set_lb_style", lbStyle).apply();
                         invalidate();
                         return;
                     }
                 }
             }
-            if (setExpand == 2 && inC) {
+            // 歌词字体卡 / 时间位置卡：点缩略图直接选
+            if (setExpand == 1) {
+                for (int k = 0; k < 5; k++) {
+                    if (setFontRect[k].contains(x, y)) {
+                        fontIdx = k;
+                        long tn = SystemClock.uptimeMillis();
+                        setFontPreviewAt = tn;
+                        Typeface tf = fontFor(fontIdx);      // 立刻把字体加载并缓存好，下一帧歌词就用新字体
+                        if (prefs != null) prefs.edit().putInt("set_lyric_font", fontIdx).apply();
+                        // 给一句看得见的反馈：点没点上、字体换没换成功，一眼就知道
+                        lyricHint = (k == 0 || tf != tfMed())
+                                ? ("字体：" + FONT_NAME[k])
+                                : "字体加载失败，已记日志";
+                        lyricHintAt = tn;
+                        try {
+                            CrashLog.write(getContext(), "FONTSEL@" + k + "=" + (lyricHint), null);
+                        } catch (Throwable ignore) { }
+                        invalidate();
+                        return;
+                    }
+                }
+            }
+            if (setExpand == 2) {
                 for (int k = 0; k < 5; k++) {
                     if (setPosRect[k].contains(x, y)) {
                         pPos = k;
@@ -2881,23 +3243,17 @@ public class PetView extends View {
                 }
             }
             // 点「歌词字体」「时间位置」这两行：就地展开 / 收起
-            if (inC) {
-                if (setRowRect[3].contains(x, y)) {
-                    setExpand = (setExpand == 1) ? 0 : 1;
-                    invalidate();
-                    return;
-                }
-                if (setRowRect[6].contains(x, y)) {
-                    setExpand = (setExpand == 2) ? 0 : 2;
-                    invalidate();
-                    return;
-                }
-            }
-            if (setReset.contains(x, y)) {
-                resetAllSettings();
+            if (setRowRect[3].contains(x, y)) {
+                setExpand = (setExpand == 1) ? 0 : 1;
                 invalidate();
                 return;
             }
+            if (setRowRect[7].contains(x, y)) {
+                setExpand = (setExpand == 2) ? 0 : 2;
+                invalidate();
+                return;
+            }
+            }   // if (inC)
             // 点空白完全无反应：不收起展开卡、不退出页面；退出只认右上角「×」
             return;
         }
@@ -2907,8 +3263,9 @@ public class PetView extends View {
             return;
         }
         if (bgPage == PG_PETS) {
+            if (x < vw * 0.03f - dp(4f) || x > vw * 0.97f + dp(4f)) return;
             // 先判删除叉：命中就把这只从 my_pets 删掉
-            for (int k = 0; k < myDelRects.size(); k++) {
+            for (int k = 0; k < myDelRects.size() && k < myBmps.size(); k++) {
                 if (!myDelRects.get(k).isEmpty() && myDelRects.get(k).contains(x, y)) {
                     if (k < myFiles.size()) {
                         try { myFiles.get(k).delete(); } catch (Throwable ignore) { }
@@ -2923,6 +3280,13 @@ public class PetView extends View {
                     return;
                 }
             }
+            // 「加我的萌宠」单独在第三行末尾，先于其它卡片判：绝不能让旧矩形把它抢走
+            if (!addRect.isEmpty() && addRect.contains(x, y)) {
+                // 换宠页留在原地：上传面板关掉后仍在这里挑萌宠
+                if (addPetHook != null) addPetHook.run();
+                invalidate();
+                return;
+            }
             for (int i = 0; i < PET_RES.length; i++) {
                 if (cardRect[i].contains(x, y)) {
                     switchPet(i);
@@ -2931,21 +3295,13 @@ public class PetView extends View {
                     return;
                 }
             }
-            for (int k = 0; k < myRects.size(); k++) {
-                if (myRects.get(k).contains(x, y)) {
+            for (int k = 0; k < myRects.size() && k < myBmps.size(); k++) {
+                if (!myRects.get(k).isEmpty() && myRects.get(k).contains(x, y)) {
                     switchPet(MY_BASE + k);
                     bgMenuOpen = false;
                     bgPage = PG_TOP;
                     return;
                 }
-            }
-            if (addRect.contains(x, y)) {
-                // 换宠页留在原地：上传面板关掉后仍在这里挑萌宠
-                if (addPetHook != null) {
-                    final Runnable hook = addPetHook;
-                    post(hook);
-                }
-                return;
             }
         } else {
             if (bgPage == PG_VIDEOS && videoGroup == 2 && bgHost != null) {
@@ -2973,7 +3329,7 @@ public class PetView extends View {
             case PG_TOP: return 4;
             case PG_PETROOT: return 2;
             case PG_WALL: return GRP_NAME.length;
-            case PG_VIDEOS: return videoGroup == 2 ? (custName.length + 1) : VID_GROUP[videoGroup].length;
+            case PG_VIDEOS: return videoGroup == 2 ? (customCount() + 1) : VID_GROUP[videoGroup].length;
             case PG_COLOR: return PAL.length;
         }
         return 0;
@@ -2987,7 +3343,7 @@ public class PetView extends View {
             bgPage = PG_VIDEOS;
         } else if (bgPage == PG_VIDEOS) {
             if (videoGroup == 2) {
-                if (i >= custName.length) {
+                if (i >= customCount()) {
                     if (bgHost != null) bgHost.openUpload();
                 } else {
                     chooseCustom(i);
@@ -3008,7 +3364,7 @@ public class PetView extends View {
 
     private String pageTitle() {
         switch (bgPage) {
-            case PG_TOP: return "自定义按键";
+            case PG_TOP: return "";   // 顶层主菜单不再显示「自定义按键」标题
             case PG_WALL: return "桌面壁纸";
             case PG_VIDEOS: return GRP_NAME[videoGroup];
             case PG_PETROOT: return "萌宠定制";
@@ -3022,8 +3378,7 @@ public class PetView extends View {
 
     private String pageHint() {
         switch (bgPage) {
-            case PG_TOP: return videoBg ? ("当前：自定义背景 · " + VID_NAME[videoIdx])
-                    : ("当前：纯色 " + PAL_NAME[colorIdx]);
+            case PG_TOP: return "";   // 顶层主菜单不再显示「当前：...」那行字
             case PG_WALL: return "选一个背景来源";
             case PG_VIDEOS: return videoGroup == 2
                     ? "扫码传视频或图片，点卡片就用，点右上角 × 删除"
@@ -3127,6 +3482,8 @@ public class PetView extends View {
 
     /** 菜单封面图缓存（decoded lazily，退出才回收） */
     private final android.util.SparseArray<Bitmap> resCache = new android.util.SparseArray<>();
+    /** 字体预览图裁掉透明边之后的版本：原图是 220×220 方图、墨迹只占中间一小块，不裁根本放不大 */
+    private final android.util.SparseArray<Bitmap> fontPrevCut = new android.util.SparseArray<>();
 
     private Bitmap resBmp(int id) {
         Bitmap b = resCache.get(id);
@@ -3217,42 +3574,43 @@ public class PetView extends View {
                 c.drawText("桌面壁纸", r.centerX(), r.top + ch * 0.64f, tmpPaint);
                 tmpPaint.clearShadowLayer();
             } else {
-                // 萌宠定制：奶油橙渐变 + 圆点 + 噜噜探头
+                // 萌宠定制：奶油橙渐变 + 小圆点装饰 + 噜噜大头探头（按设计稿方案A）
                 tmpPaint.setShader(new LinearGradient(0, r.top, 0, r.bottom,
                         CREAM_TOP, null, Shader.TileMode.CLAMP));
                 c.drawRoundRect(r, dp(18), dp(18), tmpPaint);
                 tmpPaint.setShader(null);
-                tmpPaint.setColor(0x4DFFFFFF);
-                float[][] dots = {{0.10f, 0.16f, 0.030f}, {0.22f, 0.74f, 0.020f}, {0.36f, 0.30f, 0.016f},
-                        {0.52f, 0.14f, 0.022f}, {0.62f, 0.62f, 0.018f}, {0.74f, 0.88f, 0.024f}};
-                for (float[] dd : dots) c.drawCircle(r.left + cw * dd[0], r.top + ch * dd[1], cw * dd[2], tmpPaint);
 
                 int sav = c.save();
                 Path clip = new Path();
                 clip.addRoundRect(r, dp(18), dp(18), Path.Direction.CW);
                 c.clipPath(clip);
+
+                // 白点：改用旧版的小/淡/密圆点（6 个，半径按卡宽归一化，透明度约 30%），只动背景装饰
+                tmpPaint.setColor(0x4DFFFFFF);
+                float[][] dots = {{0.10f, 0.16f, 0.030f}, {0.22f, 0.74f, 0.020f}, {0.36f, 0.30f, 0.016f},
+                        {0.52f, 0.14f, 0.022f}, {0.62f, 0.62f, 0.018f}, {0.74f, 0.88f, 0.024f}};
+                for (float[] dd : dots) c.drawCircle(r.left + cw * dd[0], r.top + ch * dd[1], cw * dd[2], tmpPaint);
+
+                // 噜噜探头：立绘放大到 1.62 倍卡高，只露头部，下方被卡片圆角裁掉
                 Bitmap lu = resBmp(R.drawable.lulu_probe);
                 if (lu != null && !lu.isRecycled()) {
-                    float lh = ch * 0.63f;
-                    float lw = lu.getWidth() * lh / lu.getHeight();
-                    float lb = r.bottom - dp(2);
-                    float ll = r.right - lw - cw * 0.035f;
-                    tmpPaint.setShader(new RadialGradient(ll + lw * 0.5f, lb - lh * 0.04f, lw * 0.66f,
-                            new int[]{0x3DB07840, 0x00B07840}, new float[]{0f, 1f}, Shader.TileMode.CLAMP));
-                    c.drawCircle(ll + lw * 0.5f, lb - lh * 0.04f, lw * 0.66f, tmpPaint);
-                    tmpPaint.setShader(null);
-                    c.drawBitmap(lu, null, new RectF(ll, lb - lh, ll + lw, lb), petPaint);
+                    float lh = ch * 1.62f;
+                    float lw = lh * lu.getWidth() / lu.getHeight();
+                    float ll = r.left + cw * 0.464f;
+                    float lt = r.top + ch * 0.106f;
+                    c.drawBitmap(lu, null, new RectF(ll, lt, ll + lw, lt + lh), petPaint);
                 }
                 c.restoreToCount(sav);
 
+                // 两行字整体比旧版下移一点，颜色加深到设计稿的深棕/浅棕
                 tmpPaint.setTypeface(tfBlack());
                 tmpPaint.setTextAlign(Paint.Align.LEFT);
                 tmpPaint.setTextSize(vh * 0.030f);
-                tmpPaint.setColor(0xFF6E340B);
-                c.drawText("萌宠定制", r.left + cw * 0.075f, r.top + ch * 0.48f, tmpPaint);
+                tmpPaint.setColor(0xFF5E3206);
+                c.drawText("萌宠定制", r.left + cw * 0.075f, r.top + ch * 0.506f, tmpPaint);
                 tmpPaint.setTextSize(vh * 0.0183f);
-                tmpPaint.setColor(0xB36E340B);
-                c.drawText("换萌宠 · 我的萌宠", r.left + cw * 0.075f, r.top + ch * 0.48f + vh * 0.030f, tmpPaint);
+                tmpPaint.setColor(0x8C6E340B);
+                c.drawText("换萌宠 · 我的萌宠", r.left + cw * 0.075f, r.top + ch * 0.506f + vh * 0.030f, tmpPaint);
             }
 
             tmpPaint.setStyle(Paint.Style.STROKE);
@@ -3548,9 +3906,279 @@ public class PetView extends View {
         tmpPaint.setStrokeCap(Paint.Cap.BUTT);
         tmpPaint.setStyle(Paint.Style.FILL);
     }
+    /* ================= 左右音乐律动灯条 ================= */
+
+    /** 两个 rgb 颜色按 t 线性混合（不含 alpha） */
+    private static int lbMix(int c1, int c2, float t) {
+        if (t <= 0f) return c1;
+        if (t >= 1f) return c2;
+        int r = (int) ((c1 >> 16 & 0xFF) + ((c2 >> 16 & 0xFF) - (c1 >> 16 & 0xFF)) * t);
+        int g = (int) ((c1 >> 8 & 0xFF) + ((c2 >> 8 & 0xFF) - (c1 >> 8 & 0xFF)) * t);
+        int b = (int) ((c1 & 0xFF) + ((c2 & 0xFF) - (c1 & 0xFF)) * t);
+        return ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF);
+    }
+
+    /** 真实音频节拍：AudioBeat 抓到车机音乐的能量与拍点，驱动灯条起伏（没抓到就不画，见 drawLightBars） */
+    private float lbPulse(float t) {
+        float e = Math.max(0f, Math.min(1f, AudioBeat.level()));
+        float b = Math.max(0f, Math.min(1f, AudioBeat.beat()));
+        return 0.35f + 0.65f * Math.min(1f, 0.55f * e + 0.45f * b);
+    }
+
+    /** 主屏左右两侧的律动灯条入口：全屏/自定义背景都画；悬浮小窗和 1/3 分屏不画 */
+    private void drawLightBars(Canvas c, float t) {
+        if (!lbOn || lbStyle <= 0 || overlayMode || narrow) return;
+        // 没抓到车机音乐（没权限 / 设备不给采）→ 不生效：灯条不画，开关旁徽标显示「未生效」
+        if (!AudioBeat.active()) return;
+        // 默认浅色壁纸（薰衣草雾·白天）：浅底上光条会糊掉，先在两侧垫一层很淡的深色边影，灯条才亮得出来
+        boolean lightBg = !videoBg && !customBg && colorIdx == 0 && bgK > 0.99f;
+        lbGain = lightBg ? 1.45f : 1f;
+        if (lightBg) {
+            if (lbDarkL == null || lbDW != vw || lbDH != vh) {
+                float bw = vw * 0.090f;
+                int[] cs = {0x66161228, 0x2A161228, 0x00161228};
+                float[] pp = {0f, 0.45f, 1f};
+                lbDarkL = new LinearGradient(0, 0, bw, 0, cs, pp, Shader.TileMode.CLAMP);
+                lbDarkR = new LinearGradient(vw, 0, vw - bw, 0, cs, pp, Shader.TileMode.CLAMP);
+                lbDW = vw;
+                lbDH = vh;
+            }
+            tmpPaint.setStyle(Paint.Style.FILL);
+            tmpPaint.setAlpha(255);
+            tmpPaint.setShader(lbDarkL);
+            c.drawRect(0, 0, vw * 0.090f, vh, tmpPaint);
+            tmpPaint.setShader(lbDarkR);
+            c.drawRect(vw - vw * 0.090f, 0, vw, vh, tmpPaint);
+            tmpPaint.setShader(null);
+        }
+        float pulse = lbPulse(t);
+        switch (lbStyle) {
+            case 1: drawLbNeon(c, t, pulse); break;
+            case 2: drawLbAurora(c, t, pulse); break;
+            case 3: drawLbStars(c, t, pulse); break;
+            case 4: drawLbLines(c, t, pulse); break;
+        }
+        tmpPaint.setShader(null);
+        tmpPaint.setAlpha(255);
+        tmpPaint.setStyle(Paint.Style.FILL);
+    }
+
+    /* ---- A 霓虹分段灯柱：左右各 14 段圆角短条，从下往上按节拍点亮，青→粉渐变 ---- */
+    private static final float[] LB_NEON_V = {
+            0.92f, 0.78f, 0.95f, 0.62f, 0.84f, 0.50f, 0.90f,
+            0.70f, 0.55f, 0.86f, 0.74f, 0.64f, 0.58f, 0.68f};
+
+    private void drawLbNeon(Canvas c, float t, float pulse) {
+        final int n = 14;
+        float segH = vh * 0.030f;
+        float gap = vh * 0.013f;
+        float total = n * segH + (n - 1) * gap;
+        float y0 = (vh - total) * 0.5f;
+        float bw = vh * 0.0278f;          // 720 高约 20px，贴边不压到左上角时间
+        float xL = vh * 0.0194f;
+        float rad = segH * 0.46f;
+        int cBot = 0x3EF2FF, cTop = 0xFF5FD2;   // 底青 → 顶粉
+        tmpPaint.setShader(null);
+        tmpPaint.setStyle(Paint.Style.FILL);
+        for (int side = 0; side < 2; side++) {
+            float x = side == 0 ? xL : vw - xL - bw;
+            // 三遍叠柔光：外圈大而淡、中圈稍亮、本体实色
+            for (int pass = 0; pass < 3; pass++) {
+                float grow = pass == 0 ? vh * 0.014f : (pass == 1 ? vh * 0.0055f : 0f);
+                float amul = pass == 0 ? 0.09f : (pass == 1 ? 0.18f : 1f);
+                for (int i = 0; i < n; i++) {
+                    float wave = 0.5f + 0.5f * (float) Math.sin(t * 2.6f - i * 0.62f + (side == 0 ? 0f : 0.9f));
+                    float scale = Math.min(1f, 0.30f + 0.95f * pulse + 0.30f * wave * pulse);
+                    float lvl = LB_NEON_V[i] * n * scale;
+                    float on = Math.max(0f, Math.min(1f, lvl - i));   // 1=整段亮，0=灭，中间=渐亮
+                    if (on <= 0f && pass < 2) continue;
+                    float y = y0 + (n - 1 - i) * (segH + gap);
+                    int col = lbMix(cBot, cTop, i / (float) (n - 1));
+                    int a = on > 0f ? (int) (255f * amul * on) : 18;
+                    if (a <= 0) continue;
+                    tmpPaint.setColor((a << 24) | col);
+                    float gy = grow * 0.7f;
+                    lbTmp.set(x - grow, y - gy, x + bw + grow, y + segH + gy);
+                    c.drawRoundRect(lbTmp, rad + grow, rad + grow, tmpPaint);
+                }
+            }
+        }
+    }
+
+    /* ---- F 极光边晕：无形状，贴边柔光渐变（青→紫→粉），很淡，随节拍呼吸 ---- */
+    private static final int LB_F_STRIPS = 14;
+
+    private void drawLbAurora(Canvas c, float t, float pulse) {
+        final int ns = LB_F_STRIPS;
+        float bw = vw * 0.050f;
+        if (lbFShaders == null || lbFW != vw || lbFH != vh) {
+            lbFShaders = new LinearGradient[ns * 2];
+            int cy = 0x5AC8FF, pu = 0xA078FF, pk = 0xFF82C8;
+            float[] pp = {0f, 1f / 6f, 2f / 6f, 0.5f, 4f / 6f, 5f / 6f, 1f};
+            for (int side = 0; side < 2; side++) {
+                for (int k = 0; k < ns; k++) {
+                    float fa = (float) Math.pow(1f - (k + 0.5f) / ns, 1.9f);
+                    int[] cc = new int[7];
+                    for (int s = 0; s < 7; s++) {
+                        float ty = pp[s];
+                        int col = lbMix(lbMix(cy, pu, Math.min(1f, ty * 2f)), pk, Math.max(0f, (ty - 0.5f) * 2f));
+                        float mod = 0.55f + 0.45f * (float) Math.sin(ty * Math.PI * 2.0 + (side == 0 ? 0.6f : 2.1f));
+                        int a = (int) (130f * fa * mod);
+                        cc[s] = (Math.max(0, Math.min(255, a)) << 24) | col;
+                    }
+                    lbFShaders[side * ns + k] = new LinearGradient(0, 0, 0, vh, cc, pp,
+                            Shader.TileMode.CLAMP);
+                }
+            }
+            lbFW = vw;
+            lbFH = vh;
+        }
+        tmpPaint.setShader(null);
+        tmpPaint.setStyle(Paint.Style.FILL);
+        for (int side = 0; side < 2; side++) {
+            for (int k = 0; k < ns; k++) {
+                float x0 = side == 0 ? k * bw / ns : vw - (k + 1) * bw / ns;
+                float x1 = side == 0 ? (k + 1) * bw / ns : vw - k * bw / ns;
+                float b = 0.70f + 0.30f * (float) Math.sin(t * (1.1f + 0.5f * pulse)
+                        + (side == 0 ? 0f : 1.5f) + k * 0.05f);
+                int aa = (int) (255f * (0.50f + 0.50f * pulse) * b * lbGain);
+                tmpPaint.setShader(lbFShaders[side * ns + k]);
+                tmpPaint.setAlpha(Math.max(0, Math.min(255, aa)));
+                c.drawRect(x0, 0, x1, vh, tmpPaint);
+            }
+        }
+        tmpPaint.setAlpha(255);
+        tmpPaint.setShader(null);
+    }
+
+    /* ---- J 星尘：边缘附近细小星点，各自按不同节奏随机明灭 ---- */
+    private void lbInitStars() {
+        if (lbStarFx != null) return;
+        int n = LB_STARS * 2;
+        lbStarFx = new float[n];
+        lbStarFy = new float[n];
+        lbStarR = new float[n];
+        lbStarA = new float[n];
+        lbStarPh = new float[n];
+        lbStarSp = new float[n];
+        lbStarC = new int[n];
+        java.util.Random r = new java.util.Random(21);   // 固定种子：星点位置每次启动都一样
+        int[] pal = {0xFFC8E6FF, 0xFFDCBEFF, 0xFFB4F5EB, 0xFFFFFFFF};
+        float[] rr = {0.9f, 1.1f, 1.4f, 1.8f, 2.3f};
+        int idx = 0;
+        for (int side = 0; side < 2; side++) {
+            for (int i = 0; i < LB_STARS; i++) {
+                float fx = (float) Math.pow(r.nextFloat(), 1.7f);   // 越靠边越密
+                float fy = 0.05f + 0.90f * r.nextFloat();
+                float rad = rr[r.nextInt(rr.length)];
+                int al = 50 + r.nextInt(161);
+                int col = pal[r.nextInt(pal.length)];
+                lbStarFx[idx] = fx;
+                lbStarFy[idx] = fy;
+                lbStarR[idx] = rad;
+                lbStarA[idx] = al;
+                lbStarC[idx] = col;
+                lbStarPh[idx] = r.nextFloat() * TAU;
+                lbStarSp[idx] = 0.8f + r.nextFloat() * 1.8f;
+                idx++;
+            }
+        }
+    }
+
+    private void drawLbStars(Canvas c, float t, float pulse) {
+        lbInitStars();
+        float sc = vh / 720f;
+        tmpPaint.setShader(null);
+        tmpPaint.setStyle(Paint.Style.FILL);
+        for (int i = 0; i < LB_STARS * 2; i++) {
+            float xin = vh * 0.020f + lbStarFx[i] * vw * 0.080f;
+            float x = (i < LB_STARS) ? xin : vw - xin;
+            float y = lbStarFy[i] * vh;
+            float r = Math.max(0.9f, lbStarR[i] * sc);
+            float tw = 0.5f + 0.5f * (float) Math.sin(t * lbStarSp[i] + lbStarPh[i]);
+            float a = lbStarA[i] * (0.18f + 0.82f * tw * tw) * (0.40f + 0.60f * pulse) * lbGain;
+            int rgb = lbStarC[i] & 0xFFFFFF;
+            int aa = (int) Math.min(255f, a);
+            if (aa <= 0) continue;
+            // 外圈柔光 + 星点本体
+            tmpPaint.setColor(((int) (aa * 0.28f) << 24) | rgb);
+            c.drawCircle(x, y, r * 2.4f, tmpPaint);
+            tmpPaint.setColor((aa << 24) | rgb);
+            c.drawCircle(x, y, r, tmpPaint);
+            if (lbStarR[i] > 2.0f) {          // 大星点带十字星芒
+                int ca = (int) (aa * 0.45f);
+                tmpPaint.setColor((ca << 24) | rgb);
+                tmpPaint.setStyle(Paint.Style.STROKE);
+                tmpPaint.setStrokeWidth(Math.max(1f, sc));
+                c.drawLine(x - r * 3f, y, x + r * 3f, y, tmpPaint);
+                c.drawLine(x, y - r * 3f, x, y + r * 3f, tmpPaint);
+                tmpPaint.setStyle(Paint.Style.FILL);
+            }
+        }
+    }
+
+    /* ---- R 三线律动：白 / 青 / 粉三条细光线错位上下滑动，中段最亮、两头渐隐 ---- */
+    private static final float[][] LB_R_SPEC = {
+            // 离边距离(720基准) 长度起 长度止 相位 颜色
+            {10f, 0.18f, 0.62f, 0.0f, 0xFFFFFF},
+            {20f, 0.30f, 0.78f, 1.6f, 0x78E6FF},
+            {30f, 0.12f, 0.50f, 3.2f, 0xFF8CD2}};
+
+    private void lbInitLines() {
+        if (lbRShaders != null) return;
+        lbRShaders = new LinearGradient[3];
+        float[] st = {0f, 0.06f, 0.16f, 0.32f, 0.5f, 0.68f, 0.84f, 0.94f, 1f};
+        for (int i = 0; i < 3; i++) {
+            int rgb = ((int) LB_R_SPEC[i][4]) & 0xFFFFFF;
+            int[] cs = new int[st.length];
+            for (int s = 0; s < st.length; s++) {
+                float env = (float) Math.pow(Math.max(0f, (float) Math.sin(Math.PI * st[s])), 0.8f);
+                cs[s] = ((int) (215f * env) << 24) | rgb;
+            }
+            lbRShaders[i] = new LinearGradient(0f, 0f, 0f, 1f, cs, st, Shader.TileMode.CLAMP);
+        }
+    }
+
+    private void drawLbLines(Canvas c, float t, float pulse) {
+        lbInitLines();
+        float sc = vh / 720f;
+        float lw = Math.max(2f, 3f * sc);
+        float speed = 0.55f + 0.45f * pulse;
+        tmpPaint.setShader(null);
+        tmpPaint.setStyle(Paint.Style.FILL);
+        for (int side = 0; side < 2; side++) {
+            for (int i = 0; i < 3; i++) {
+                float[] sp = LB_R_SPEC[i];
+                float off = sp[0] * sc;
+                float sway = (float) Math.sin(sp[3] + (side == 0 ? 0f : 1.0f) + t * speed);
+                float cy = vh * (sp[1] + sp[2]) * 0.5f + vh * 0.05f * sway;
+                float lenK = 0.88f + 0.12f * (float) Math.sin(t * (0.9f + 0.5f * pulse) + sp[3] * 1.7f
+                        + (side == 0 ? 0f : 0.7f));
+                float hh = vh * (sp[2] - sp[1]) * 0.5f * lenK;
+                float top = cy - hh, bot = cy + hh;
+                float x = side == 0 ? off : vw - off - lw;
+                float alphaK = 255f * (0.50f + 0.50f * pulse) * (0.82f + 0.18f * (0.5f + 0.5f * sway)) * lbGain;
+                // 三遍叠柔光：宽而淡 → 中 → 本体
+                for (int pass = 0; pass < 3; pass++) {
+                    float w = pass == 0 ? lw * 5.0f : (pass == 1 ? lw * 2.4f : lw);
+                    float pa = pass == 0 ? alphaK * 0.20f : (pass == 1 ? alphaK * 0.42f : alphaK);
+                    tmpPaint.setShader(lbRShaders[i]);
+                    tmpPaint.setAlpha(Math.max(0, Math.min(255, (int) pa)));
+                    c.save();
+                    c.translate(x - (w - lw) * 0.5f, top);
+                    c.scale(w, bot - top);            // 局部坐标 0~1 铺满整条线
+                    c.drawRect(0f, 0f, 1f, 1f, tmpPaint);
+                    c.restore();
+                }
+            }
+        }
+        tmpPaint.setAlpha(255);
+        tmpPaint.setShader(null);
+    }
+
     /* ================= 设置页 ================= */
 
-    private static final int SET_ROWS = 13;   // 设置页行数
+    private static final int SET_ROWS = 14;   // 设置页行数
     private static final String[] FONT_NAME = {"默认", "马善政", "志莽行书", "龙藏", "刘建毛草"};
     private static final String[] POS_NAME = {"左上", "左下", "中上", "右下", "右上"};
     private static final int SET_GRP = 0xFF9C9689;      // 分组标题
@@ -3561,7 +4189,22 @@ public class PetView extends View {
 
     /** 设置面板：平时不透明；拖动滑块时整块变半透明，让后面的时间/歌词/悬浮萌宠露出来实时变化 */
     private void drawSettingsCard(Canvas c) {
-        boolean dragging = setRow > 0;
+        // 灯条开着但还没给录音权限：进设置页时自动要一次授权，不然采集起不来
+        if (lbOn && !lbPermAsked && !overlayMode) {
+            Context pcx = getContext();
+            if (!AudioBeat.hasPermission(pcx)) {
+                lbPermAsked = true;
+                if (pcx instanceof Activity) {
+                    try {
+                        ((Activity) pcx).requestPermissions(
+                                new String[]{"android.permission.RECORD_AUDIO"}, 0x5A11);
+                    } catch (Throwable ignore) { }
+                }
+            }
+        }
+        // 拖滑块时、或刚点完字体缩略图后 1.6 秒内，整张卡半透明，好让背后的歌词/时间实时露出来
+        boolean dragging = setRow > 0
+                || (setFontPreviewAt > 0L && now - setFontPreviewAt < 1600L);
         float cw = vw * 0.62f, ch = vh * 0.84f;
         RectF r = new RectF(vw * 0.5f - cw * 0.5f, vh * 0.5f - ch * 0.5f,
                 vw * 0.5f + cw * 0.5f, vh * 0.5f + ch * 0.5f);
@@ -3633,10 +4276,10 @@ public class PetView extends View {
         setContentTop = y0;
         setContentBottom = setReset.top - vh * 0.008f;
 
-        int[] grp = {0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 3, 3};
-        int[] ic = {0, 1, 7, 8, 2, 3, 9, 4, 4, 10, 11, 5, 6};
+        int[] grp = {0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 3, 3};
+        int[] ic = {0, 1, 7, 8, 12, 2, 3, 9, 4, 4, 10, 11, 5, 6};
         String[] gt = {"歌词", "时间", "悬浮", "天气"};
-        String[] nm = {"歌词显示", "歌词调节大小", "歌词锁定", "歌词字体",
+        String[] nm = {"歌词显示", "歌词调节大小", "歌词锁定", "歌词字体", "律动灯条",
                 "时间调节大小", "日期调节大小", "时间位置",
                 "退后台悬浮萌宠", "后台悬浮萌宠调节大小", "退后台走动", "走动速度",
                 "天气特效", "效果预览"};
@@ -3651,7 +4294,8 @@ public class PetView extends View {
             }
             totalH += rh + rgap;
             if (i == 3 && setExpand == 1) totalH += fontCardH();
-            if (i == 6 && setExpand == 2) totalH += posCardH();
+            if (i == 4 && lbOn) totalH += lbCardH();
+            if (i == 7 && setExpand == 2) totalH += posCardH();
         }
         float viewH = Math.max(1f, setContentBottom - setContentTop);
         setMaxScroll = Math.max(0f, totalH + vh * 0.006f - viewH);
@@ -3706,14 +4350,16 @@ public class PetView extends View {
             c.drawText(nm[i], icx + ir + dp(12),
                     row.centerY() - (lfm.ascent + lfm.descent) * 0.5f, tmpPaint);
 
-            if (i == 0 || i == 2 || i == 7 || i == 9 || i == 11) {
+            if (i == 0 || i == 2 || i == 4 || i == 8 || i == 10 || i == 12) {
                 // 右：状态徽标 + 开关
-                boolean on = (i == 0) ? lyricOn : (i == 2 ? lyricLock : (i == 7 ? floatOn : (i == 9 ? walkOn : wxOn)));
+                boolean on = (i == 0) ? lyricOn : (i == 2 ? lyricLock : (i == 4 ? lbOn
+                        : (i == 8 ? floatOn : (i == 10 ? walkOn : wxOn))));
                 float sh = vh * 0.042f, swd = sh * 1.85f;
                 float sr = row.right - dp(16);
                 RectF swr = (i == 0) ? setSwitch
-                        : (i == 2 ? setLyricLockSwitch : (i == 7 ? setFloatSwitch
-                        : (i == 9 ? setWalkSwitch : setWxSwitch)));
+                        : (i == 2 ? setLyricLockSwitch : (i == 4 ? setLbSwitch
+                        : (i == 8 ? setFloatSwitch
+                        : (i == 10 ? setWalkSwitch : setWxSwitch))));
                 swr.set(sr - swd, row.centerY() - sh * 0.5f, sr, row.centerY() + sh * 0.5f);
                 tmpPaint.setColor(on ? 0xFF34C759 : 0xFFD6D1C6);
                 c.drawRoundRect(swr, sh * 0.5f, sh * 0.5f, tmpPaint);
@@ -3730,7 +4376,7 @@ public class PetView extends View {
                 } else if (i == 2) {
                     good = lyricLock;
                     bt = lyricLock ? "已锁定" : "可拖动";
-                } else if (i == 7) {
+                } else if (i == 8) {
                     boolean perm = false;
                     try {
                         perm = Settings.canDrawOverlays(getContext());
@@ -3740,7 +4386,13 @@ public class PetView extends View {
                     if (!floatOn) bt = "已关闭";
                     else if (!perm) bt = "缺悬浮窗权限";
                     else bt = "已生效";
-                } else if (i == 9) {
+                } else if (i == 4) {
+                    // 律动灯条：只有真正抓到车机音乐正在播放时才算「已生效」
+                    good = lbOn && AudioBeat.active();
+                    if (!lbOn) bt = "已关闭";
+                    else if (good) bt = "已生效";
+                    else bt = "未生效";
+                } else if (i == 10) {
                     // 退后台走动：悬浮关掉时它自然不会动，这里如实写清楚
                     boolean perm = false;
                     try {
@@ -3769,8 +4421,9 @@ public class PetView extends View {
                 float bw = tmpPaint.measureText(bt) + dp(32);
                 float bh = vh * 0.034f;
                 RectF bgr = (i == 0) ? setBadge
-                        : (i == 2 ? setLyricLockBadge : (i == 7 ? setFloatBadge
-                        : (i == 9 ? setWalkBadge : setWxBadge)));
+                        : (i == 2 ? setLyricLockBadge : (i == 4 ? setLbBadge
+                        : (i == 8 ? setFloatBadge
+                        : (i == 10 ? setWalkBadge : setWxBadge))));
                 bgr.set(swr.left - dp(12) - bw, row.centerY() - bh * 0.5f,
                         swr.left - dp(12), row.centerY() + bh * 0.5f);
                 int bg = good ? 0xFFE6F7E8 : 0xFFFFEFD8;
@@ -3789,7 +4442,7 @@ public class PetView extends View {
                 Paint.FontMetrics bfm = tmpPaint.getFontMetrics();
                 c.drawText(bt, bgr.left + dp(17),
                         row.centerY() - (bfm.ascent + bfm.descent) * 0.5f, tmpPaint);
-            } else if (i == 3 || i == 6) {
+            } else if (i == 3 || i == 7) {
                 // 选择行：右边显示当前值 + 箭头，点整行就地展开（不做二级页）
                 String val = (i == 3) ? FONT_NAME[Math.max(0, Math.min(4, fontIdx))]
                         : POS_NAME[Math.max(0, Math.min(4, pPos))];
@@ -3823,7 +4476,7 @@ public class PetView extends View {
                     c.drawLine(ax + ar * 0.6f, ay, ax - ar * 0.3f, ay + ar * 0.6f, tmpPaint);
                 }
                 tmpPaint.setStyle(Paint.Style.FILL);
-            } else if (i == 10) {
+            } else if (i == 11) {
                 // 走动速度：慢 / 中 / 快 三颗胶囊，点一下立刻生效
                 float chh = vh * 0.040f;
                 float cwid = vh * 0.050f;
@@ -3859,7 +4512,7 @@ public class PetView extends View {
                             crs[k].centerY() - (cfm.ascent + cfm.descent) * 0.5f, tmpPaint);
                     tmpPaint.setTextAlign(Paint.Align.LEFT);
                 }
-            } else if (i == 12) {
+            } else if (i == 13) {
                 // 效果预览：下雨 / 下雪两颗胶囊，点了强制飘 15 秒
                 float chh = vh * 0.040f;
                 float cwid = vh * 0.068f;
@@ -3925,7 +4578,10 @@ public class PetView extends View {
             if (i == 3 && setExpand == 1) {
                 y += drawFontCard(c, new RectF(x0, y, x1, y + fontCardH() - dp(6f)));
             }
-            if (i == 6 && setExpand == 2) {
+            if (i == 4 && lbOn) {
+                y += drawLbCard(c, new RectF(x0, y, x1, y + lbCardH() - dp(6f)));
+            }
+            if (i == 7 && setExpand == 2) {
                 y += drawPosCard(c, new RectF(x0, y, x1, y + posCardH() - dp(6f)));
             }
         }
@@ -3999,7 +4655,7 @@ public class PetView extends View {
             Bitmap fb = fontPrevBmp(k);
             if (fb != null && !fb.isRecycled()) {
                 float iw = fb.getWidth(), ih = fb.getHeight();
-                float maxW = bw * 0.90f, maxH = bh * 0.90f;
+                float maxW = bw * 0.74f, maxH = bh * 0.64f;
                 float s = Math.min(maxW / iw, maxH / ih);
                 float dw = iw * s, dh = ih * s;
                 float dx = b.centerX() - dw * 0.5f;
@@ -4009,7 +4665,7 @@ public class PetView extends View {
                 // 兜底：图取不到时直接用该字体画字，绝不出现空格子
                 tmpPaint.setTypeface(fontFor(k));
                 tmpPaint.setTextAlign(Paint.Align.CENTER);
-                tmpPaint.setTextSize(bh * 0.62f);
+                tmpPaint.setTextSize(bh * 0.50f);
                 tmpPaint.setColor(0xFF2E2B25);
                 Paint.FontMetrics fmz = tmpPaint.getFontMetrics();
                 c.drawText("萌", b.centerX(), b.centerY() - (fmz.ascent + fmz.descent) * 0.5f, tmpPaint);
@@ -4085,6 +4741,200 @@ public class PetView extends View {
         return posCardH();
     }
 
+    private float lbCellH() {
+        return vh * 0.104f;
+    }
+
+    private float lbCardH() {
+        return dp(9f) * 2 + lbCellH() * 2 + dp(7f) + dp(6f);
+    }
+
+    /** 律动灯条预览卡：一行 2 个，共 4 款（霓虹 / 极光 / 星尘 / 三线）；开关关着时整张卡不画 */
+    private float drawLbCard(Canvas c, RectF box) {
+        tmpPaint.setShader(null);
+        tmpPaint.setAlpha(255);
+        tmpPaint.setStyle(Paint.Style.FILL);
+        tmpPaint.setColor(0xFFF7F5EF);
+        c.drawRoundRect(box, dp(14), dp(14), tmpPaint);
+        setLbCard.set(box);
+        float pd = dp(9f), gp = dp(7f);
+        float cellW = (box.width() - pd * 2 - gp) / 2f;
+        float cellH = (box.height() - pd * 2 - gp) / 2f;
+        float t = SystemClock.uptimeMillis() * 0.001f;
+        for (int k = 1; k <= 4; k++) {
+            int idx = k - 1;
+            int row = idx / 2, col = idx % 2;
+            RectF b = new RectF(box.left + pd + col * (cellW + gp),
+                    box.top + pd + row * (cellH + gp),
+                    box.left + pd + col * (cellW + gp) + cellW,
+                    box.top + pd + row * (cellH + gp) + cellH);
+            setLbRect[k].set(b);
+            boolean on = (lbStyle == k);
+            tmpPaint.setStyle(Paint.Style.FILL);
+            tmpPaint.setShader(null);
+            tmpPaint.setAlpha(255);
+            tmpPaint.setColor(on ? 0xFFFFF7E4 : 0xFFFFFFFF);
+            c.drawRoundRect(b, dp(10), dp(10), tmpPaint);
+            tmpPaint.setStyle(Paint.Style.STROKE);
+            tmpPaint.setStrokeWidth(dp(on ? 2.2f : 1.2f));
+            tmpPaint.setColor(on ? SET_ACCENT : 0xFFE2DCCF);
+            c.drawRoundRect(b, dp(10), dp(10), tmpPaint);
+            tmpPaint.setStyle(Paint.Style.FILL);
+
+            // 左：迷你屏（16:9）+ 同款灯条预览
+            float m = dp(5f);
+            float sh = cellH - m * 2;
+            float sw = sh * 16f / 9f;
+            RectF scr = new RectF(b.left + dp(6f), b.top + m, b.left + dp(6f) + sw, b.top + m + sh);
+            drawLbMini(c, scr, k, t);
+
+            // 右：名字 + 一句说明
+            tmpPaint.setShader(null);
+            tmpPaint.setAlpha(255);
+            tmpPaint.setStyle(Paint.Style.FILL);
+            tmpPaint.setTypeface(tfMed());
+            tmpPaint.setTextAlign(Paint.Align.LEFT);
+            tmpPaint.setTextSize(vh * 0.0195f);
+            tmpPaint.setColor(on ? 0xFF4A3A10 : 0xFF2E2B25);
+            Paint.FontMetrics tfm2 = tmpPaint.getFontMetrics();
+            c.drawText(LB_NAME[k], scr.right + dp(9f),
+                    b.centerY() - vh * 0.006f - (tfm2.ascent + tfm2.descent) * 0.5f, tmpPaint);
+            tmpPaint.setTypeface(tfNorm());
+            tmpPaint.setTextSize(vh * 0.0132f);
+            tmpPaint.setColor(on ? 0xFF9C6A1B : 0xFF8A8478);
+            Paint.FontMetrics dfm2 = tmpPaint.getFontMetrics();
+            c.drawText(LB_DESC[k], scr.right + dp(9f),
+                    b.centerY() + vh * 0.021f - (dfm2.ascent + dfm2.descent) * 0.5f, tmpPaint);
+        }
+        tmpPaint.setShader(null);
+        tmpPaint.setAlpha(255);
+        tmpPaint.setStyle(Paint.Style.FILL);
+        tmpPaint.setTextAlign(Paint.Align.LEFT);
+        return lbCardH();
+    }
+
+    /** 灯条预览迷你屏：深色渐变底 + 按样式画两侧灯条（尺寸全按 scr 算，不动主屏的 vw/vh） */
+    private void drawLbMini(Canvas c, RectF s, int style, float t) {
+        int state = c.save();
+        Path cp = new Path();
+        cp.addRoundRect(s, dp(6), dp(6), Path.Direction.CW);
+        c.clipPath(cp);
+        float W = s.width(), H = s.height();
+        tmpPaint.setStyle(Paint.Style.FILL);
+        tmpPaint.setAlpha(255);
+        tmpPaint.setShader(new LinearGradient(s.left, s.top, s.right, s.bottom,
+                0xFF1A1730, 0xFF332B56, Shader.TileMode.CLAMP));
+        c.drawRect(s, tmpPaint);
+        tmpPaint.setShader(null);
+        if (style == 1) {
+            // 霓虹分段：左右各 14 段，底青 → 顶粉
+            final int n = 14;
+            float segH = H * 0.040f, gap = H * 0.020f;
+            float total = n * segH + (n - 1) * gap;
+            float y0 = s.top + (H - total) * 0.5f;
+            float bw = Math.max(1.8f, W * 0.020f);
+            float rad = segH * 0.46f;
+            for (int side = 0; side < 2; side++) {
+                float x = side == 0 ? s.left + W * 0.030f : s.right - W * 0.030f - bw;
+                for (int i = 0; i < n; i++) {
+                    float wave = 0.5f + 0.5f * (float) Math.sin(t * 2.6f - i * 0.62f + (side == 0 ? 0f : 0.9f));
+                    float lv = LB_NEON_V[i] * (0.45f + 0.60f * wave);
+                    int col = lbMix(0x3EF2FF, 0xFF5FD2, i / (float) (n - 1));
+                    int a = (int) (Math.max(0f, Math.min(1f, lv)) * 255f);
+                    float y = y0 + (n - 1 - i) * (segH + gap);
+                    tmpPaint.setColor(((int) (a * 0.22f) << 24) | col);
+                    c.drawRoundRect(new RectF(x - bw * 0.7f, y - segH * 0.15f,
+                            x + bw * 1.7f, y + segH * 1.15f), rad, rad, tmpPaint);
+                    tmpPaint.setColor((a << 24) | col);
+                    c.drawRoundRect(new RectF(x, y, x + bw, y + segH), rad, rad, tmpPaint);
+                }
+            }
+        } else if (style == 2) {
+            // 极光：贴边柔光带，青 → 紫 → 粉
+            LinearGradient lg = new LinearGradient(0, s.top, 0, s.bottom,
+                    new int[]{0xFF5AC8FF, 0xFFA078FF, 0xFFFF82C8}, new float[]{0f, 0.5f, 1f},
+                    Shader.TileMode.CLAMP);
+            final int ns = 10;
+            float bw = W * 0.062f;
+            for (int side = 0; side < 2; side++) {
+                for (int k = 0; k < ns; k++) {
+                    float fa = (float) Math.pow(1f - (k + 0.5f) / ns, 1.5f);
+                    float x0 = side == 0 ? s.left + k * bw / ns : s.right - (k + 1) * bw / ns;
+                    float x1 = side == 0 ? s.left + (k + 1) * bw / ns : s.right - k * bw / ns;
+                    float mod = 0.65f + 0.35f * (float) Math.sin(t * 1.3f + k * 0.35f + (side == 0 ? 0f : 1.4f));
+                    tmpPaint.setShader(lg);
+                    tmpPaint.setAlpha((int) (220f * fa * mod));
+                    c.drawRect(x0, s.top, x1, s.bottom, tmpPaint);
+                }
+            }
+            tmpPaint.setShader(null);
+            tmpPaint.setAlpha(255);
+        } else if (style == 3) {
+            // 星尘：边缘星星点点
+            java.util.Random r = new java.util.Random(21);
+            int[] pal = {0xFFC8E6FF, 0xFFDCBEFF, 0xFFB4F5EB, 0xFFFFFFFF};
+            for (int side = 0; side < 2; side++) {
+                for (int i = 0; i < 16; i++) {
+                    float fx = (float) Math.pow(r.nextFloat(), 1.7f);
+                    float fy = 0.06f + 0.88f * r.nextFloat();
+                    float rr = 0.6f + r.nextFloat() * 0.9f;
+                    float al = 0.35f + r.nextFloat() * 0.65f;
+                    int col = pal[r.nextInt(pal.length)];
+                    float ph = r.nextFloat() * 6.28f, sp = 0.8f + r.nextFloat() * 1.8f;
+                    float xin = W * 0.018f + fx * W * 0.15f;
+                    float x = side == 0 ? s.left + xin : s.right - xin;
+                    float y = s.top + fy * H;
+                    float tw = 0.5f + 0.5f * (float) Math.sin(t * sp + ph);
+                    int a = (int) (255f * al * (0.25f + 0.75f * tw * tw));
+                    int rgb = col & 0xFFFFFF;
+                    tmpPaint.setColor(((int) (a * 0.30f) << 24) | rgb);
+                    c.drawCircle(x, y, rr * 2.2f, tmpPaint);
+                    tmpPaint.setColor((a << 24) | rgb);
+                    c.drawCircle(x, y, rr, tmpPaint);
+                }
+            }
+        } else if (style == 4) {
+            // 三线：白 / 青 / 粉三条细线错位滑动
+            int[] cols = {0xFFFFFF, 0x78E6FF, 0xFF8CD2};
+            float[] fx = {0.016f, 0.030f, 0.044f};
+            float[] c0 = {0.40f, 0.54f, 0.32f};
+            float[] c1 = {0.22f, 0.26f, 0.24f};
+            float lw = Math.max(1.4f, H * 0.026f);
+            tmpPaint.setStyle(Paint.Style.STROKE);
+            tmpPaint.setStrokeCap(Paint.Cap.ROUND);
+            for (int side = 0; side < 2; side++) {
+                for (int i = 0; i < 3; i++) {
+                    float sway = (float) Math.sin(i * 1.6f + (side == 0 ? 0f : 1f) + t * 0.9f);
+                    float cy = s.top + H * (c0[i] + 0.07f * sway);
+                    float hh = H * c1[i] * (0.88f + 0.12f * (float) Math.sin(t * 1.1f + i * 1.7f));
+                    float x = side == 0 ? s.left + W * fx[i] : s.right - W * fx[i];
+                    int rgb = cols[i];
+                    tmpPaint.setShader(null);
+                    tmpPaint.setColor((46 << 24) | rgb);
+                    tmpPaint.setStrokeWidth(lw * 3.2f);
+                    c.drawLine(x, cy - hh, x, cy + hh, tmpPaint);
+                    tmpPaint.setColor((150 << 24) | rgb);
+                    tmpPaint.setStrokeWidth(lw * 1.8f);
+                    c.drawLine(x, cy - hh, x, cy + hh, tmpPaint);
+                    tmpPaint.setColor((255 << 24) | rgb);
+                    tmpPaint.setStrokeWidth(lw);
+                    c.drawLine(x, cy - hh * 0.82f, x, cy + hh * 0.82f, tmpPaint);
+                }
+            }
+            tmpPaint.setStyle(Paint.Style.FILL);
+            tmpPaint.setStrokeCap(Paint.Cap.BUTT);
+        }
+        // 细边：让深色迷你屏和白色卡片分开
+        tmpPaint.setShader(null);
+        tmpPaint.setAlpha(255);
+        tmpPaint.setStyle(Paint.Style.STROKE);
+        tmpPaint.setStrokeWidth(dp(1f));
+        tmpPaint.setColor(0x33000000);
+        c.drawRoundRect(s, dp(6), dp(6), tmpPaint);
+        tmpPaint.setStyle(Paint.Style.FILL);
+        c.restoreToCount(state);
+    }
+
     /** 设置页每行左侧的小图标：0/1 歌词、2 时钟、3 日历、4 悬浮窗 */
     private void drawSetIcon(Canvas c, int kind, float cx, float cy, float r, int col) {
         tmpPaint.setShader(null);
@@ -4155,6 +5005,16 @@ public class PetView extends View {
                     180f, 180f, false, tmpPaint);
             c.drawLine(cx, cy + r * 0.20f, cx + r * 0.58f, cy - r * 0.42f, tmpPaint);
             c.drawCircle(cx, cy + r * 0.20f, r * 0.14f, tmpPaint);
+        } else if (kind == 12) {
+            // 律动灯条：三根高低不一的竖条
+            tmpPaint.setStyle(Paint.Style.FILL);
+            float bw2 = r * 0.36f;
+            c.drawRoundRect(new RectF(cx - r * 0.90f, cy - r * 0.28f, cx - r * 0.90f + bw2, cy + r * 0.88f),
+                    bw2 * 0.5f, bw2 * 0.5f, tmpPaint);
+            c.drawRoundRect(new RectF(cx - bw2 * 0.5f, cy - r * 0.94f, cx + bw2 * 0.5f, cy + r * 0.88f),
+                    bw2 * 0.5f, bw2 * 0.5f, tmpPaint);
+            c.drawRoundRect(new RectF(cx + r * 0.90f - bw2, cy - r * 0.08f, cx + r * 0.90f, cy + r * 0.88f),
+                    bw2 * 0.5f, bw2 * 0.5f, tmpPaint);
         } else {
             // 播放三角（效果预览）
             Path tp = new Path();
@@ -4171,9 +5031,9 @@ public class PetView extends View {
     /** 设置页行索引 → 滑块行号（1 歌词 2 时间 3 日期 5 悬浮）；不是滑块就 -1 */
     private int sliderRowOf(int i) {
         if (i == 1) return 1;
-        if (i == 4) return 2;
-        if (i == 5) return 3;
-        if (i == 8) return 5;
+        if (i == 5) return 2;
+        if (i == 6) return 3;
+        if (i == 9) return 5;
         return -1;
     }
 
@@ -4269,6 +5129,8 @@ public class PetView extends View {
                 .putFloat("set_float_pct", floatPct)
                 .putBoolean("set_walk_on", walkOn)
                 .putInt("set_walk_speed", walkSpeed)
+                .putInt("set_lb_style", lbStyle)
+                .putBoolean("set_lb_on", lbOn)
                 .apply();
     }
 
@@ -4292,6 +5154,10 @@ public class PetView extends View {
         walkSpeed = 0;
         wxOn = true;
         floatOn = true;
+        lbOn = true;                 // 律动灯条回到开启
+        lbStyle = 1;                 // 律动灯条回到默认霓虹
+        lbEnergy = 0f;
+        lbLastAt = 0L;
         resetLyric();
         if (prefs != null) {
             prefs.edit()
@@ -4312,6 +5178,8 @@ public class PetView extends View {
                     .putFloat("set_float_pct", floatPct)
                     .putBoolean("set_walk_on", walkOn)
                     .putInt("set_walk_speed", walkSpeed)
+                    .putInt("set_lb_style", lbStyle)
+                    .putBoolean("set_lb_on", lbOn)
                     .apply();
         }
         resetTipAt = SystemClock.uptimeMillis();
@@ -4528,7 +5396,8 @@ public class PetView extends View {
         }
         // 纯色页只轻轻压暗，让五套色本身的明暗差看得出来
         // 设置页正在拖动滑块时同样轻压暗，好让用户看清时间和歌词的实时变化
-        boolean setDragging = (bgPage == PG_SETTINGS && setRow > 0);
+        boolean setDragging = (bgPage == PG_SETTINGS && (setRow > 0
+                || (setFontPreviewAt > 0L && now - setFontPreviewAt < 1600L)));
         tmpPaint.setColor(bgPage == PG_COLOR ? 0x3312101C : (setDragging ? 0x2E12101C : 0x9E12101C));
         c.drawRect(0, 0, vw, vh, tmpPaint);
 
@@ -4540,8 +5409,9 @@ public class PetView extends View {
             return;
         }
         if (bgPage == PG_ABOUT) {
-            drawBack(c);
+            // 关于卡片是不透明的，先画卡片再画返回按钮，否则 16:9 屏上返回按钮右半截会被盖住
             drawAboutCard(c);
+            drawBack(c);
             tmpPaint.setTextAlign(Paint.Align.LEFT);
             return;
         }
@@ -4550,7 +5420,8 @@ public class PetView extends View {
         tmpPaint.setTypeface(tfMed());
         tmpPaint.setTextSize(vh * 0.033f);
         tmpPaint.setColor(0xF5FFFFFF);
-        c.drawText(pageTitle(), vw * 0.5f, vh * 0.115f, tmpPaint);
+        String t = pageTitle();
+        if (t.length() > 0) c.drawText(t, vw * 0.5f, vh * 0.115f, tmpPaint);
         tmpPaint.setTextSize(vh * 0.021f);
         tmpPaint.setColor(0xB3FFFFFF);
         String h = pageHint();
