@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = 'Continue'
+$ErrorActionPreference = 'Continue'
 $ROOT = Split-Path -Parent $MyInvocation.MyCommand.Path
 $APP  = Join-Path $ROOT 'app'
 $BT   = Join-Path $ROOT 'dl\bt\android-14'
@@ -21,7 +21,7 @@ Write-Host '[2/7] aapt2 link'
     --manifest "$APP\AndroidManifest.xml" -R "$BUILD\res.zip" `
     -A "$APP\assets" `
     --java "$BUILD\gen" --min-sdk-version 26 --target-sdk-version 34 `
-    --version-code 165 --version-name 3.0.18 --auto-add-overlay
+    --version-code 175 --version-name 3.0.28 --auto-add-overlay
 if ($LASTEXITCODE -ne 0) { throw 'aapt2 link failed' }
 
 Write-Host '[3/7] javac'
@@ -52,13 +52,16 @@ if (-not (Test-Path $KS)) {
         -validity 10000 -storetype PKCS12 -storepass pet123456 -keypass pet123456 `
         -dname "CN=Pet Raccoon, OU=Car, O=Pet, L=Zhongshan, ST=Guangdong, C=CN" | Out-Null
 }
-$OUT = Join-Path $ROOT '萌宠-v3.0.18.apk'
+$OUTDIR = 'C:\Users\admin\Desktop\萌宠apk'
+New-Item -ItemType Directory -Force -Path $OUTDIR | Out-Null
+$OUT = Join-Path $OUTDIR '萌宠-v3.0.28.apk'
 & "$BT\apksigner.bat" sign --ks $KS --ks-pass pass:pet123456 --key-pass pass:pet123456 `
     --out $OUT "$BUILD\app-aligned.apk"
 if ($LASTEXITCODE -ne 0) { throw 'apksigner failed' }
 
 & "$BT\apksigner.bat" verify --print-certs $OUT | Select-Object -First 3
 Get-Item $OUT | Select-Object Name, Length, FullName | Format-List
+
 
 
 
