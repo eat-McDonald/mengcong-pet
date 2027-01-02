@@ -60,6 +60,7 @@ public class MainActivity extends Activity implements PetView.BgHost {
     private static final long[] THUMB_MS = {3, 5, 2, 8, 12, 1};
     private boolean narrowNow = false;
     private boolean overlayHinted = false;
+    private boolean isForeground = false;
 
     /* ---- 手机扫码上传 + 自定义素材 ---- */
     private static final int UP_PORT = 8899;
@@ -270,24 +271,91 @@ public class MainActivity extends Activity implements PetView.BgHost {
         }
     }
 
+    /**
+     * 桌面壁纸模式（内置视频 / 上传的视频 / 上传的照片）下，前台也照样挂着「退后台」那只整屏悬浮萌宠：
+     * 整屏任意位置能放能拖、会散步会互动，压在最上层。
+     * 1/3 分屏（narrowNow）或纯色底、后台悬浮开关关着时不挂。
+     */
+    private boolean wantWallFloat() {
+        if (narrowNow) return false;
+        android.content.SharedPreferences sp = getSharedPreferences("pet", MODE_PRIVATE);
+        if (!sp.getBoolean("set_float_on", true)) return false;
+        return sp.getInt("bg_mode", 0) != 0;
+    }
+
+    /** 前台：按当前模式决定悬浮萌宠挂还是收（壁纸模式→挂，纯色底→收） */
+    private void syncOverlay() {
+        if (wantWallFloat()) showOverlay();
+        else hideOverlay();
+    }
+
+    /** 悬浮大小等参数变了：正挂着（壁纸模式前台 / 退后台）就按新参数重挂一次 */
+    private void refreshOverlayIfShown() {
+        if (isForeground && !wantWallFloat()) return;   // 纯色底前台：本来就没悬浮，别乱挂
+        if (!getSharedPreferences("pet", MODE_PRIVATE).getBoolean("set_float_on", true)) return;
+        if (!Settings.canDrawOverlays(this)) return;
+        try {
+            Intent i = new Intent(this, PetOverlayService.class);
+            i.setAction(PetOverlayService.ACTION_REFRESH);
+            startService(i);
+        } catch (Throwable ignore) {
+        }
+    }
+
+    @Override
+    public void onWallModeChanged() {
+        syncOverlay();
+    }
+
+    @Override
+    public void refreshFloatOverlay() {
+        refreshOverlayIfShown();
+    }
+
     @Override
     protected void onStart() {
         super.onStart();
-        hideOverlay();
+        syncOverlay();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        isForeground = true;
         applyImmersiveMode();
         warmOverlay();
+        syncOverlay();
         if (pet != null && pet.isVideoBg()) startVideo(pet.videoIndex());
         else if (pet != null && pet.isCustomBg()) playCustom(pet.customIndex());
     }
 
     @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        try {
+            if (requestCode == 0x5A12) {
+                // 定位权限结果：拿到了马上按 GPS 重新定位、取一次天气；没拿到 Weather 内部会自动退回 IP
+                Weather.refresh();
+            } else if (requestCode == 0x5A11) {
+                // 录音权限结果：拿到后立刻按麦克风启动律动采集
+                AudioBeat.ensure(this, true);
+            }
+            if (pet != null) pet.invalidate();
+        } catch (Throwable ignore) { }
+    }
+
+    @Override
+    protected void onPause() {
+        isForeground = false;
+        super.onPause();
+    }
+
+    @Override
     protected void onStop() {
         super.onStop();
+        // 退到后台（含切成退后台悬浮宠）就别再占着麦克风：停掉律动采集，省电也不让车机一直亮麦克风图标；
+        // 回到前台窗口重新可见时，PetView 会按灯条开关状态自动把采集拉起
+        try { AudioBeat.ensure(this, false); } catch (Throwable ignore) { }
         if (player != null && player.isPlaying()) player.pause();
         if (uploadPanel != null) closeUploadPanel();
         showOverlay();
@@ -339,6 +407,8 @@ public class MainActivity extends Activity implements PetView.BgHost {
         } else if (pet != null && pet.isCustomVideo()) {
             playCustom(pet.customIndex());
         }
+        // 1/3 分屏回到 App 自带的萌宠画面，不叠悬浮；切回全屏/2/3 壁纸模式时再挂上
+        syncOverlay();
     }
 
     @Override
@@ -605,6 +675,10 @@ public class MainActivity extends Activity implements PetView.BgHost {
         Collections.sort(list, new Comparator<File>() {
             @Override public int compare(File a, File b) { return a.getName().compareTo(b.getName()); }
         });
+        // 只保留最新的 MAX_CUSTOM 个：PetView 的卡片槽位固定，历史多出来的既画不下也会数组越界
+        if (list.size() > PetView.MAX_CUSTOM) {
+            list = new ArrayList<File>(list.subList(list.size() - PetView.MAX_CUSTOM, list.size()));
+        }
         int n = list.size();
         custFiles = new String[n];
         custNames = new String[n];
@@ -808,7 +882,7 @@ public class MainActivity extends Activity implements PetView.BgHost {
                                     closeUploadPanel();
                                     toast(r == 1
                                             ? "加好了：进「换宠」面板第二行最后一只就是它"
-                                            : "加进去了，但照片没有透明底，会带一块方底；想让它是 Q 版萌宠，扫右边那个自动生成的码");
+                                            : "加进去了，但照片没有透明底，会带一块方底；换成透明底 PNG 更干净");
                                 } else if (r == 3) {
                                     toast("换宠面板已经有 6 只了，先删一只（文件管理 my_pets 目录）再传");
                                 } else {
@@ -845,9 +919,7 @@ public class MainActivity extends Activity implements PetView.BgHost {
 
         FrameLayout scrim = new FrameLayout(this);
         scrim.setBackgroundColor(0xF2100E16);
-        scrim.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { closeUploadPanel(); }
-        });
+        // 点空白不再关闭面板：只是吃掉这一下，退出只认右上角「×」和下方「关闭」
         scrim.setClickable(true);
 
         LinearLayout card = new LinearLayout(this);
@@ -869,7 +941,7 @@ public class MainActivity extends Activity implements PetView.BgHost {
         card.addView(t1);
 
         TextView t2 = new TextView(this);
-        t2.setText(forPet ? "左边传现成透明底图，右边传普通照片、车机本地算" : "手机连同一个 Wi-Fi，扫下面的码");
+        t2.setText(forPet ? "手机连同一个 Wi-Fi，扫下面的码传透明底 PNG" : "手机连同一个 Wi-Fi，扫下面的码");
         t2.setTextSize(14);
         t2.setTextColor(0xFF6F6885);
         t2.setGravity(Gravity.CENTER);
@@ -879,28 +951,17 @@ public class MainActivity extends Activity implements PetView.BgHost {
         lp2.bottomMargin = dp(18);
         card.addView(t2, lp2);
 
-        String urlQ = url + "q";
-        if (forPet) {
-            // 两个入口：①自己传现成的透明底 PNG ②传普通照片、车机本地算力自动生成 Q 版
-            int qs = dp(300);
-            LinearLayout qrow = new LinearLayout(this);
-            qrow.setOrientation(LinearLayout.HORIZONTAL);
-            qrow.setGravity(Gravity.CENTER_HORIZONTAL);
-            qrow.addView(qrBox("① 自己传 PNG", url, "传现成的透明底图，1:1 使用", qs));
-            qrow.addView(qrBox("② 拍照自动生成", urlQ, "车机本地算力，离线出图", qs));
-            card.addView(qrow);
-
-            TextView t3 = new TextView(this);
-            t3.setText("① " + url + "\n② " + urlQ);
-            t3.setTextSize(13);
-            t3.setTextColor(0xFF3B3363);
-            t3.setGravity(Gravity.CENTER);
-            LinearLayout.LayoutParams lp4 = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            lp4.topMargin = dp(14);
-            card.addView(t3, lp4);
-        } else {
-            int qsBg = dp(300);
+        // 只留一个入口：扫码传现成 PNG（「拍照自动生成 Q 版」用不上，已去掉，不再出第二个码）
+        {
+            // 按当前窗口尺寸算，不能拿整块屏幕的 DisplayMetrics：
+            // 分屏 / 自由窗口下窗口比屏小，按整屏算会把卡片和二维码挤出可视区
+            int winW = (root != null && root.getWidth() > 0)
+                    ? root.getWidth() : getResources().getDisplayMetrics().widthPixels;
+            int winH = (root != null && root.getHeight() > 0)
+                    ? root.getHeight() : getResources().getDisplayMetrics().heightPixels;
+            int fitW = Math.max(dp(120), winW - dp(26) * 2 - dp(40));
+            int fitH = Math.max(dp(140), winH - dp(290));
+            int qsBg = Math.min(forPet ? dp(380) : dp(300), Math.max(dp(180), Math.min(fitW, fitH)));
             ImageView qr = new ImageView(this);
             Bitmap qb = QrUtil.make(url, qsBg);
             if (qb != null) {
@@ -957,10 +1018,33 @@ public class MainActivity extends Activity implements PetView.BgHost {
         });
         card.addView(close);
 
+        // 卡片 + 右上角「×」：包一层 FrameLayout，叉号压在卡片右上角，点它才关闭
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.addView(card, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+
+        TextView xClose = new TextView(this);
+        xClose.setText("×");
+        xClose.setTextSize(24);
+        xClose.setTextColor(0xFF2B2440);
+        xClose.setGravity(Gravity.CENTER);
+        GradientDrawable xd = new GradientDrawable();
+        xd.setColor(0x142B2440);
+        xd.setCornerRadius(dp(14));
+        xClose.setBackground(xd);
+        xClose.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { closeUploadPanel(); }
+        });
+        FrameLayout.LayoutParams xlp = new FrameLayout.LayoutParams(dp(48), dp(48));
+        xlp.gravity = Gravity.TOP | Gravity.END;
+        xlp.topMargin = dp(10);
+        xlp.rightMargin = dp(10);
+        wrap.addView(xClose, xlp);
+
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
         lp.gravity = Gravity.CENTER;
-        scrim.addView(card, lp);
+        scrim.addView(wrap, lp);
         root.addView(scrim, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         uploadPanel = scrim;

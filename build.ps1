@@ -1,4 +1,9 @@
-﻿$ErrorActionPreference = 'Continue'
+param(
+    [int]$VersionCode = 196,
+    [string]$VersionName = '3.0.42',
+    [string]$OutName = 'mengcong-v3.0.42.apk'
+)
+$ErrorActionPreference = 'Continue'
 $ROOT = Split-Path -Parent $MyInvocation.MyCommand.Path
 $APP  = Join-Path $ROOT 'app'
 $BT   = Join-Path $ROOT 'dl\bt\android-14'
@@ -19,9 +24,9 @@ if ($LASTEXITCODE -ne 0) { throw 'aapt2 compile failed' }
 Write-Host '[2/7] aapt2 link'
 & "$BT\aapt2.exe" link -o "$BUILD\app-unsigned.apk" -I $JARD `
     --manifest "$APP\AndroidManifest.xml" -R "$BUILD\res.zip" `
-    -A "$APP\assets" `
+    -A "$APP\assets" -0 ttf `
     --java "$BUILD\gen" --min-sdk-version 26 --target-sdk-version 34 `
-    --version-code 165 --version-name 3.0.18 --auto-add-overlay
+    --version-code $VersionCode --version-name $VersionName --auto-add-overlay
 if ($LASTEXITCODE -ne 0) { throw 'aapt2 link failed' }
 
 Write-Host '[3/7] javac'
@@ -32,8 +37,10 @@ if ($LASTEXITCODE -ne 0) { Get-Content "$BUILD\javac.err" | Write-Host; throw 'j
 if ((Get-Item "$BUILD\javac.err").Length -gt 0) { Get-Content "$BUILD\javac.err" -TotalCount 10 | Write-Host }
 
 Write-Host '[4/7] d8'
-$clss = Get-ChildItem -Path "$BUILD\classes" -Recurse -Filter *.class | ForEach-Object { $_.FullName }
-& "$BT\d8.bat" --lib $JARD --min-api 26 --release --output "$BUILD\dex" @($clss + $ZJAR)
+# 类文件多时直接列在命令行会超长（cmd 8191 上限），先打成 jar 再交给 d8
+& "$JDK\bin\jar.exe" cf "$BUILD\classes.jar" -C "$BUILD\classes" .
+if ($LASTEXITCODE -ne 0) { throw 'jar failed' }
+& "$BT\d8.bat" --lib $JARD --min-api 26 --release --output "$BUILD\dex" "$BUILD\classes.jar" $ZJAR
 if ($LASTEXITCODE -ne 0) { throw 'd8 failed' }
 
 Write-Host '[5/7] package dex'
@@ -52,13 +59,17 @@ if (-not (Test-Path $KS)) {
         -validity 10000 -storetype PKCS12 -storepass pet123456 -keypass pet123456 `
         -dname "CN=Pet Raccoon, OU=Car, O=Pet, L=Zhongshan, ST=Guangdong, C=CN" | Out-Null
 }
-$OUT = Join-Path $ROOT '萌宠-v3.0.18.apk'
+$OUTDIR = Join-Path $ROOT 'out'
+New-Item -ItemType Directory -Force -Path $OUTDIR | Out-Null
+# ASCII 输出名：脚本无 BOM，旧版 shell 按 ANSI 读会把中文文件名读乱
+$OUT = Join-Path $OUTDIR $OutName
 & "$BT\apksigner.bat" sign --ks $KS --ks-pass pass:pet123456 --key-pass pass:pet123456 `
     --out $OUT "$BUILD\app-aligned.apk"
 if ($LASTEXITCODE -ne 0) { throw 'apksigner failed' }
 
 & "$BT\apksigner.bat" verify --print-certs $OUT | Select-Object -First 3
 Get-Item $OUT | Select-Object Name, Length, FullName | Format-List
+
 
 
 
